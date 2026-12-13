@@ -4022,22 +4022,47 @@ function proximaAbertura(agora = new Date()): string {
 
 // Linha do dia pra Sophia, de 45 dias antes das férias até o fim delas. Muda
 // só de um dia pro outro, então não atrapalha o cache da conversa.
-function avisoRecesso(agora = new Date()): string | undefined {
+// As datas do recesso em dd/mm, quando faltam até `diasAntes` dias pra ele
+// começar (ou ele já começou e não acabou). Usado pela linha da Sophia e pelo
+// aviso que o relay põe acima dos botões de fechar.
+function datasRecesso(
+  diasAntes: number,
+  agora = new Date(),
+): { inicio: string; fim: string; ultimoDiaUtil: string; volta: string; emCurso: boolean } | undefined {
   if (!RECESSO_INICIO || !RECESSO_FIM) return undefined
   const { dia } = partesBrasilia(agora)
   const inicio = new Date(`${RECESSO_INICIO}T12:00:00-03:00`)
   const fim = new Date(`${RECESSO_FIM}T12:00:00-03:00`)
-  if (dia > RECESSO_FIM || inicio.getTime() - agora.getTime() > 45 * 24 * 60 * 60 * 1000) return undefined
+  if (dia > RECESSO_FIM || inicio.getTime() - agora.getTime() > diasAntes * 24 * 60 * 60 * 1000) return undefined
   const ddmm = (d: Date) => partesBrasilia(d).dia.split('-').reverse().slice(0, 2).join('/')
   let ultimoDiaUtil = new Date(inicio.getTime() - 24 * 60 * 60 * 1000)
   while (!diaUtil(ultimoDiaUtil)) ultimoDiaUtil = new Date(ultimoDiaUtil.getTime() - 24 * 60 * 60 * 1000)
   let volta = new Date(fim.getTime() + 24 * 60 * 60 * 1000)
   while (!diaUtil(volta)) volta = new Date(volta.getTime() + 24 * 60 * 60 * 1000)
+  return { inicio: ddmm(inicio), fim: ddmm(fim), ultimoDiaUtil: ddmm(ultimoDiaUtil), volta: ddmm(volta), emCurso: emRecesso(dia) }
+}
+
+function avisoRecesso(agora = new Date()): string | undefined {
+  const r = datasRecesso(45, agora)
+  if (!r) return undefined
   return (
-    `Férias coletivas: a Quick para de ${ddmm(inicio)} a ${ddmm(fim)} e volta em ${ddmm(volta)}. ` +
+    `Férias coletivas: a Quick para de ${r.inicio} a ${r.fim} e volta em ${r.volta}. ` +
     `Nesse período não há produção, retirada nem resposta da equipe — você continua atendendo, cotando e fechando. ` +
-    `O prazo de produção só conta dias úteis fora das férias: o último dia de produção é ${ddmm(ultimoDiaUtil)}; ` +
+    `O prazo de produção só conta dias úteis fora das férias: o último dia de produção é ${r.ultimoDiaUtil}; ` +
     `o que não ficar pronto até lá sai depois da volta. Diga isso ao passar o prazo.`
+  )
+}
+
+// 13/12: no teste só com o Haiku a Sophia passou "fica pronto em 2 a 5 dias
+// úteis" a 5 dias das férias sem falar delas. Não depende mais dela: a partir
+// de 21 dias antes, o relay põe esta linha acima dos botões de fechar.
+function linhaRecessoCliente(agora = new Date()): string | undefined {
+  const r = datasRecesso(21, agora)
+  if (!r) return undefined
+  if (r.emCurso) return `🗓️ Estamos em férias coletivas: a produção volta em ${r.volta}, e o prazo conta a partir daí.`
+  return (
+    `🗓️ Atenção: teremos férias coletivas de ${r.inicio} a ${r.fim}. O prazo conta a partir do pagamento e da aprovação da arte. ` +
+    `O último dia de produção é ${r.ultimoDiaUtil}; o que não ficar pronto até lá sai a partir de ${r.volta}.`
   )
 }
 
@@ -4045,13 +4070,48 @@ const PENDENCIA_PEDIDO = /\barte\b|cria[cç][aã]o|frete|correios|motoboy|uber|e
 const AVISO_IMEDIATO = /urgente|hoje|amanh[aã]|pessoa|atendente|falar com|status|boleto|parcel|reclama/i
 const PENDENCIAS_ESPERA_MS = 15 * 60 * 1000
 const pendencias = new Map<string, { itens: string[]; pushName?: string; timer: ReturnType<typeof setTimeout> }>()
+const ARTE_GENERICA = 'criação de arte (cliente não tem a arte)'
+const ARTE_RE = /\barte\b/i
+
+// 13/12: o cliente tocou "Ainda não tenho" e a Sophia respondeu "já avisei" sem
+// chamar a equipe — o aviso do pedido fechado saiu sem a arte. Quando a última
+// pergunta foi sobre a arte e ele diz que não tem, o relay anota sozinho.
+// "vocês fazem" e "precisa criar" soltos pegavam "vocês fazem entrega em
+// Contagem?" e "não precisa criar, já tenho" como cliente sem arte.
+const SEM_ARTE = /^\s*(ainda )?n[aã]o( tenho)?( ainda| n[aã]o)?\s*[.!]?\s*$|n[aã]o tenho (a |nenhuma )?arte|(?<!n[aã]o )precis(o|a)(mos)? (criar|fazer)|voc[eê]s (criam|fazem|podem fazer|podem criar) (a |uma )?arte|(criar|fazer) (a|uma) arte/i
+function registrarSemArte(chatId: string, texto: string, seq: number, pushName?: string): void {
+  if (!SEM_ARTE.test(texto)) return
+  const ultimaSaida = log.filter((e) => e.chatId === chatId && e.direction === 'out' && (e.seq ?? 0) < seq).pop()
+  if (!ultimaSaida || !ARTE_RE.test(ultimaSaida.text) || !ultimaSaida.text.includes('?')) return
+  anotarPendencia(chatId, ARTE_GENERICA, pushName)
+}
+
+// Linhas que o próprio relay põe acima dos botões de fechar (13/12): a arte que
+// a equipe ainda vai orçar e as férias coletivas. Antes elas dependiam da
+// Sophia lembrar, e no teste o fechamento saiu só com "total R$ 289,70".
+function avisosAntesDeFechar(chatId: string): string[] {
+  const linhas: string[] = []
+  if ((pendencias.get(chatId)?.itens ?? []).some((i) => ARTE_RE.test(i))) {
+    linhas.push('🎨 A criação da arte é à parte: a equipe te passa o valor e o prazo dela por aqui.')
+  }
+  const recesso = linhaRecessoCliente()
+  const seisHoras = Date.now() - 6 * 60 * 60 * 1000
+  const jaFalouDeFerias = log.some((e) => e.chatId === chatId && e.direction === 'out' && e.timestamp > seisHoras && /f[ée]rias/i.test(e.text))
+  if (recesso && !jaFalouDeFerias) linhas.push(recesso)
+  return linhas
+}
 
 function anotarPendencia(chatId: string, motivo: string, pushName?: string): void {
   const atual = pendencias.get(chatId)
   if (atual) clearTimeout(atual.timer)
   const itens = atual?.itens ?? []
   const curto = motivo.replace(/\s+/g, ' ').trim().slice(0, 70)
-  if (curto && !itens.includes(curto)) itens.push(curto)
+  // A anotação genérica do relay ("criação de arte") dá lugar à da Sophia,
+  // que diz o produto e a quantidade — uma linha só sobre a arte no aviso.
+  const generica = itens.indexOf(ARTE_GENERICA)
+  if (generica >= 0 && curto !== ARTE_GENERICA && ARTE_RE.test(curto)) itens.splice(generica, 1)
+  const jaTemArte = curto === ARTE_GENERICA && itens.some((i) => ARTE_RE.test(i))
+  if (curto && !jaTemArte && !itens.includes(curto)) itens.push(curto)
   const timer = setTimeout(() => {
     const p = tirarPendencias(chatId)
     if (p.length) void avisarEquipe(chatId, pushName, `📋 Orçamento em aberto: ${p.join('; ')}`, 'pendencias')
@@ -4474,7 +4534,9 @@ let closePromptIdx = 0
 // done. Since that question already covers "another product", the buttons are
 // just close or talk to the team.
 function offersOrderButtons(chatId: string, pergunta?: string): Promise<{ ok: boolean; status: number; data: unknown }> {
-  const body = pergunta?.trim() || CLOSE_PROMPTS[closePromptIdx++ % CLOSE_PROMPTS.length]
+  const pergFinal = pergunta?.trim() || CLOSE_PROMPTS[closePromptIdx++ % CLOSE_PROMPTS.length]
+  const avisos = avisosAntesDeFechar(chatId)
+  const body = avisos.length ? `${avisos.join('\n')}\n\n${pergFinal}` : pergFinal
   return sendButtons(chatId, body, [
     { id: 'wiz|close', title: '✅ Fechar pedido' },
     { id: 'wiz|ajustar', title: '✏️ Ajustar pedido' },
@@ -5698,6 +5760,7 @@ async function handleWithAI(
   seq: number,
   pushName?: string,
 ): Promise<void> {
+  registrarSemArte(chatId, userText, seq, pushName)
   // Asked on 28/11: a new item is a new product, so Sonnet opens it again
   // (with the carousel) just like at the start of the conversation.
   if (/mais um item|incluir mais|outro (item|produto)|adicionar (mais|outro)|mais (um|algum) produto/i.test(userText)) {
@@ -5897,13 +5960,22 @@ async function handleWithAI(
         const colchetes = opcoesEntreColchetes(replyText)
         if (colchetes) {
           console.log(`ai: opções entre colchetes viraram lista sem nova chamada (chatId=${chatId})`)
-          if (colchetes.intro) {
-            const sent = await sendText(chatId, colchetes.intro, citar())
+          // 13/12: "Precisa de mais alguma coisa?" no texto e "Qual você
+          // prefere?" nos botões logo abaixo — duas perguntas pra mesma
+          // escolha. Texto curto que já termina perguntando vira o corpo dos
+          // botões, numa mensagem só.
+          let { intro, pergunta } = colchetes
+          if (!pergunta && intro.endsWith('?') && intro.length <= 900) {
+            pergunta = intro
+            intro = ''
+          }
+          if (intro) {
+            const sent = await sendText(chatId, intro, citar())
             if (!sent.ok) console.error('ai: send failed:', sent.data)
           }
           await sendAiOptions(
             chatId,
-            { pergunta: colchetes.pergunta ?? 'Qual você prefere?', opcoes: colchetes.opcoes.map((t) => ({ titulo: t, valor: t })) },
+            { pergunta: pergunta ?? 'Qual você prefere?', opcoes: colchetes.opcoes.map((t) => ({ titulo: t, valor: t })) },
             citar(),
           )
           return
