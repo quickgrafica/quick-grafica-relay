@@ -2349,7 +2349,7 @@ function matchMaterial(
     return wantWords.every((w) => nameWords.has(w) || name.includes(w))
   })
   if (hits.length === 1) return hits[0]
-  if (hits.length > 1) return 'ambiguo'
+  if (hits.length > 1) return narrowMaterialHits(wantWords, hits) ?? 'ambiguo'
 
   // Last resort, the original substring behaviour — kept so nothing that used
   // to resolve stops resolving.
@@ -2357,6 +2357,32 @@ function matchMaterial(
   if (loose.length === 1) return loose[0]
   if (loose.length > 1) return 'ambiguo'
   return undefined
+}
+
+// On 13/12 "Vinil Brilho" (the button title the assistant itself wrote) also
+// matched other vinyl variants, so the calculator answered 'ambiguo' and the
+// assistant asked the material a second time. A candidate carrying a word that
+// changes what the product IS (transparente, metalizado…) that the customer
+// never said is not what they meant; among the rest, the one with the fewest
+// extra words wins. Filler like "adesivo"/"papel" doesn't count as extra.
+const MATERIAL_QUALIFICADORES = ['transparente', 'metalizado', 'prata', 'dourado', 'tinta', 'branca', 'holografico', 'hotstamping', 'semi']
+const MATERIAL_NEUTRAS = new Set(['adesivo', 'papel', 'de', 'com', 'em'])
+function narrowMaterialHits(
+  wantWords: string[],
+  hits: Array<{ name: string; extra: number }>,
+): { name: string; extra: number } | undefined {
+  const pedidas = new Set(wantWords)
+  const semQualificador = hits.filter((m) => {
+    const words = normalize(m.name).split(/\s+/)
+    return !words.some((w) => MATERIAL_QUALIFICADORES.includes(w) && !pedidas.has(w))
+  })
+  if (semQualificador.length === 1) return semQualificador[0]
+  if (semQualificador.length === 0) return undefined
+  const extras = (m: { name: string }) =>
+    normalize(m.name).split(/\s+/).filter((w) => !pedidas.has(w) && !MATERIAL_NEUTRAS.has(w)).length
+  const min = Math.min(...semQualificador.map(extras))
+  const melhores = semQualificador.filter((m) => extras(m) === min)
+  return melhores.length === 1 ? melhores[0] : undefined
 }
 
 function materialList(): string {
@@ -3704,6 +3730,67 @@ function splitForWhatsApp(text: string, limit = WA_TEXT_LIMIT): string[] {
   return chunks.filter((c) => c.length > 0)
 }
 
+// Asked on 13/12: "quero que ela quebre mais linhas, tá muito embolado". The
+// model writes the summary as one block and long answers as one paragraph;
+// spacing them out here costs no tokens and holds whatever the model writes.
+// Summaries: a blank line after the header, before each item title, before
+// the delivery/deadline/payment lines and before the total. Long single
+// paragraphs: one paragraph per sentence (very short ones stay together).
+const LINHA_EMOJI = /^\p{Extended_Pictographic}/u
+function tipoDaLinha(l: string): 'vazia' | 'titulo' | 'item' | 'preco' | 'emoji' | 'total' | 'texto' {
+  const t = l.trim()
+  if (!t) return 'vazia'
+  if (/^(💰\s*)?\*?total\b/i.test(t)) return 'total'
+  // An item's own price stays with its lines.
+  if (/^💰/.test(t)) return 'preco'
+  if (/^[•\-–▪]\s/.test(t)) return 'item'
+  if (/^\*[^*]+\*:?$/.test(t)) return 'titulo'
+  if (LINHA_EMOJI.test(t)) return 'emoji'
+  return 'texto'
+}
+function organizarResumo(texto: string): string {
+  const out: string[] = []
+  let anterior: ReturnType<typeof tipoDaLinha> = 'vazia'
+  for (const linha of texto.split('\n')) {
+    const tipo = tipoDaLinha(linha)
+    if (tipo === 'vazia') {
+      if (out.length && out[out.length - 1] !== '') out.push('')
+      anterior = 'vazia'
+      continue
+    }
+    const separa =
+      anterior !== 'vazia' &&
+      ((tipo === 'titulo') ||
+        (tipo === 'total') ||
+        (tipo === 'emoji' && anterior !== 'emoji') ||
+        (tipo === 'texto' && (anterior === 'item' || anterior === 'preco' || anterior === 'emoji' || anterior === 'total')) ||
+        (anterior === 'titulo' && /resumo/i.test(out[out.length - 1])))
+    if (separa && out.length && out[out.length - 1] !== '') out.push('')
+    out.push(linha.trimEnd())
+    anterior = tipo
+  }
+  return out.join('\n').trim()
+}
+function organizarParagrafo(texto: string): string {
+  // "R$ 940,00." keeps its decimals: only a sentence end followed by a space
+  // and a capital letter, an emoji or bold starts a new paragraph.
+  const frases = texto.split(/(?<=[.!?])\s+(?=[A-ZÀ-Ú*]|\p{Extended_Pictographic})/u)
+  if (frases.length < 3) return texto
+  const blocos: string[] = []
+  for (const f of frases) {
+    const ult = blocos[blocos.length - 1]
+    if (ult !== undefined && ult.length < 60 && !ult.endsWith('?')) blocos[blocos.length - 1] = `${ult} ${f}`
+    else blocos.push(f)
+  }
+  return blocos.join('\n\n')
+}
+function organizarTexto(texto: string): string {
+  const t = texto.replace(/\r/g, '').replace(/\n{3,}/g, '\n\n')
+  if (/resumo do pedido/i.test(t) || (/R\$\s*\d/.test(t) && /total/i.test(t) && t.split('\n').length >= 4)) return organizarResumo(t)
+  if (!t.includes('\n') && t.length > 220) return organizarParagrafo(t)
+  return t
+}
+
 async function sendText(
   to: string,
   text: string,
@@ -3715,7 +3802,7 @@ async function sendText(
     return { ok: false, status: 0, data: { error: 'empty text' } }
   }
 
-  const parts = splitForWhatsApp(clean)
+  const parts = splitForWhatsApp(organizarTexto(clean))
   let last: { ok: boolean; status: number; data: unknown } = { ok: false, status: 0, data: null }
 
   for (let i = 0; i < parts.length; i++) {
@@ -3808,7 +3895,7 @@ async function sendButtons(
     type: 'interactive',
     interactive: {
       type: 'button',
-      body: { text: clampBody(body) },
+      body: { text: clampBody(organizarTexto(body)) },
       action: { buttons: waButtons },
     },
   }
@@ -3846,7 +3933,7 @@ async function sendList(
     interactive: {
       type: 'list',
       ...(opts.header ? { header: { type: 'text', text: opts.header.slice(0, 60) } } : {}),
-      body: { text: clampBody(opts.body) },
+      body: { text: clampBody(organizarTexto(opts.body)) },
       ...(opts.footer ? { footer: { text: opts.footer.slice(0, 60) } } : {}),
       action: {
         button: opts.buttonText.slice(0, 20),
@@ -3947,6 +4034,10 @@ function fechouAgora(chatId: string): boolean {
 // step in WhatsApp Manager — and, until Meta approves it, the alert falls
 // back to free text, which is delivered only inside that window.
 const EQUIPE_WHATSAPP = env('EQUIPE_WHATSAPP').replace(/\D/g, '')
+// Asked on 13/12: "Falar com atendente" takes the customer straight to the
+// attendant's own WhatsApp. For now that is the number that gets the reports;
+// ATENDENTE_WHATSAPP, when set, points it somewhere else.
+const ATENDENTE_WHATSAPP = (env('ATENDENTE_WHATSAPP') || EQUIPE_WHATSAPP).replace(/\D/g, '')
 const EQUIPE_MODELO = env('EQUIPE_MODELO') || 'aviso_equipe'
 const EQUIPE_MODELO_TEXTO =
   'Atendimento solicitado no WhatsApp da Quick Gráfica.\n\n' +
@@ -4192,38 +4283,57 @@ async function graphWaba(
 // Status of the alert template in a WABA ("APPROVED", "PENDING", "REJECTED"…),
 // creating it when it does not exist yet. Cached, rechecked every few minutes
 // while it is not approved.
-async function statusModeloAviso(waba: string, forcar = false): Promise<{ status: string; motivo?: string }> {
+interface ModeloAviso {
+  nome: string
+  texto: string
+  exemplo: string[]
+}
+const MODELO_AVISO_V1: ModeloAviso = {
+  nome: EQUIPE_MODELO,
+  texto: EQUIPE_MODELO_TEXTO,
+  exemplo: ['Maria Silva', '(31) 99999-0000', '1000 cartões de visita · R$ 198,00', 'https://wa.me/5531999990000'],
+}
+// 13/12: "quero que ela monte os relatórios mais organizados". A template
+// parameter cannot hold a line break, so the old alert put the whole order in
+// one line ("Pedido: ✅ PEDIDO FECHADO: … · R$ … | pendente: …"). This one has
+// a line per part. Until Meta approves it, the old one keeps going out.
+const MODELO_AVISO_V2: ModeloAviso = {
+  nome: env('EQUIPE_MODELO_V2') || 'aviso_equipe_v2',
+  texto:
+    'Aviso da Sophia: {{1}}\n\n' +
+    '👤 Cliente: {{2}}\n📞 Telefone: {{3}}\n\n' +
+    '🧾 Pedido: {{4}}\n💳 Pagamento: {{5}}\n📌 Pendências: {{6}}\n\n' +
+    'Responder ao cliente: {{7}}',
+  exemplo: ['Pedido fechado ✅', 'Maria Silva', '(31) 99999-0000', '1000 cartões de visita · R$ 198,00', 'Pix', 'criação de arte', 'https://wa.me/5531999990000'],
+}
+
+async function statusModeloAviso(waba: string, forcar = false, def: ModeloAviso = MODELO_AVISO_V1): Promise<{ status: string; motivo?: string }> {
   if (!waba) return { status: 'SEM_WABA', motivo: 'conta do WhatsApp (WABA) ainda desconhecida' }
-  const cache = modeloStatus.get(waba)
+  const chaveCache = def === MODELO_AVISO_V1 ? waba : `${waba}|${def.nome}`
+  const cache = modeloStatus.get(chaveCache)
   if (!forcar && cache && (cache.status === 'APPROVED' || Date.now() - cache.at < MODELO_RECHECK_MS)) return cache
 
   const guardar = (status: string, motivo?: string) => {
-    modeloStatus.set(waba, { status, motivo, at: Date.now() })
+    modeloStatus.set(chaveCache, { status, motivo, at: Date.now() })
     return { status, motivo }
   }
-  const lista = await graphWaba(waba, `/message_templates?name=${encodeURIComponent(EQUIPE_MODELO)}&fields=name,status,language,rejected_reason`)
+  const lista = await graphWaba(waba, `/message_templates?name=${encodeURIComponent(def.nome)}&fields=name,status,language,rejected_reason`)
   if (!lista.ok) {
     console.error('aviso-equipe: não consegui consultar o modelo:', JSON.stringify(lista.data).slice(0, 400))
     return guardar('ERRO', 'falha ao consultar os modelos da conta')
   }
   const achado = ((lista.data as { data?: Array<{ name: string; status: string; language: string; rejected_reason?: string }> }).data ?? []).find(
-    (t) => t.name === EQUIPE_MODELO && t.language === 'pt_BR',
+    (t) => t.name === def.nome && t.language === 'pt_BR',
   )
   if (achado) return guardar(achado.status, achado.rejected_reason && achado.rejected_reason !== 'NONE' ? achado.rejected_reason : undefined)
 
   const criado = await graphWaba(waba, '/message_templates', {
     method: 'POST',
     body: {
-      name: EQUIPE_MODELO,
+      name: def.nome,
       language: 'pt_BR',
       category: 'UTILITY',
-      components: [
-        {
-          type: 'BODY',
-          text: EQUIPE_MODELO_TEXTO,
-          example: { body_text: [['Maria Silva', '(31) 99999-0000', '1000 cartões de visita · R$ 198,00', 'https://wa.me/5531999990000']] },
-        },
-      ],
+      components: [{ type: 'BODY', text: def.texto, example: { body_text: [def.exemplo] } }],
     },
   })
   if (!criado.ok) {
@@ -4231,7 +4341,7 @@ async function statusModeloAviso(waba: string, forcar = false): Promise<{ status
     return guardar('ERRO', 'a Meta recusou criar o modelo (veja os logs)')
   }
   const status = (criado.data as { status?: string }).status ?? 'PENDING'
-  console.log(`aviso-equipe: modelo "${EQUIPE_MODELO}" criado na conta ${waba} — status ${status}`)
+  console.log(`aviso-equipe: modelo "${def.nome}" criado na conta ${waba} — status ${status}`)
   return guardar(status)
 }
 
@@ -4278,18 +4388,34 @@ async function avisarEquipe(chatId: string, pushName?: string, motivo?: string, 
   // Sent from the same number the customer is talking to.
   const destino = chatKey(EQUIPE_WHATSAPP, phoneId)
 
-  const modelo = await statusModeloAviso(wabaPorNumero.get(phoneId) || WABA_ID)
-  if (modelo.status === 'APPROVED') {
-    const r = await waApi('/messages', {
+  const waba = wabaPorNumero.get(phoneId) || WABA_ID
+  const partes = partesDoAviso(motivo, setor, pedido)
+  const v2 = await statusModeloAviso(waba, false, MODELO_AVISO_V2)
+  const enviarModelo = (nomeModelo: string, valores: string[]) =>
+    waApi('/messages', {
       messaging_product: 'whatsapp',
       to: destino,
       type: 'template',
       template: {
-        name: EQUIPE_MODELO,
+        name: nomeModelo,
         language: { code: 'pt_BR' },
-        components: [{ type: 'body', parameters: params.map((text) => ({ type: 'text', text })) }],
+        components: [{ type: 'body', parameters: valores.map((text) => ({ type: 'text', text })) }],
       },
     })
+  if (v2.status === 'APPROVED') {
+    const r = await enviarModelo(
+      MODELO_AVISO_V2.nome,
+      [partes.titulo, params[0], params[1], partes.pedido, partes.pagamento, partes.pendencias, params[3]].map(paramModelo),
+    )
+    if (r.ok) {
+      console.log(`aviso-equipe: avisado ${EQUIPE_WHATSAPP} sobre ${chatId} (modelo novo)`)
+      return
+    }
+    console.error('aviso-equipe: modelo novo recusado, indo do antigo:', JSON.stringify(r.data).slice(0, 300))
+  }
+  const modelo = await statusModeloAviso(waba)
+  if (modelo.status === 'APPROVED') {
+    const r = await enviarModelo(EQUIPE_MODELO, params)
     if (r.ok) {
       console.log(`aviso-equipe: avisado ${EQUIPE_WHATSAPP} sobre ${chatId} (modelo)`)
       return
@@ -4299,13 +4425,79 @@ async function avisarEquipe(chatId: string, pushName?: string, motivo?: string, 
   }
 
   const texto =
-    `🙋 Cliente pediu atendimento\n\nCliente: ${params[0]}\nTelefone: ${params[1]}\nPedido: ${params[2]}\n\nResponder: ${params[3]}`
+    `🔔 *${partes.titulo}*\n\n👤 Cliente: ${params[0]}\n📞 Telefone: ${params[1]}\n\n🧾 Pedido: ${partes.pedido}\n💳 Pagamento: ${partes.pagamento}\n📌 Pendências: ${partes.pendencias}\n\nResponder: ${params[3]}`
   const r = await sendText(destino, texto)
   if (r.ok) console.log(`aviso-equipe: avisado ${EQUIPE_WHATSAPP} sobre ${chatId} (texto livre)`)
   else
     console.error(
       `aviso-equipe: NÃO entregue a ${EQUIPE_WHATSAPP} — sem modelo aprovado e a equipe não escreveu para este número nas últimas 24h`,
     )
+}
+
+// Splits what the alert carries into the lines of the new template. The
+// closed-order alert comes as "✅ PEDIDO FECHADO: <itens> · R$ X | pendente:
+// pagamento: pix; criação de arte"; chamar_equipe as "[setor] motivo".
+function partesDoAviso(
+  motivo: string | undefined,
+  setor: string | undefined,
+  pedido: { valor: number; produto?: string } | undefined,
+): { titulo: string; pedido: string; pagamento: string; pendencias: string } {
+  let m = (motivo ?? '').trim()
+  let pend: string[] = []
+  const corte = m.indexOf(' | pendente: ')
+  if (corte >= 0) {
+    pend = m.slice(corte + 13).split(/;\s*/).filter(Boolean)
+    m = m.slice(0, corte).trim()
+  }
+  const pg = pend.find((p) => /^pagamento:/i.test(p))
+  pend = pend.filter((p) => p !== pg)
+  const pagamento = pg ? pg.replace(/^pagamento:\s*/i, '') : '-'
+  let titulo = 'Cliente pediu atendimento'
+  if (/^✅\s*PEDIDO FECHADO/i.test(m)) {
+    titulo = 'Pedido fechado ✅'
+    m = m.replace(/^✅\s*PEDIDO FECHADO:?\s*/i, '').replace(/^\(valor na conversa\)$/i, 'valor na conversa')
+  } else if (/^📦/.test(m)) {
+    titulo = 'Cliente quer acompanhar um pedido 📦'
+    m = m.replace(/^📦\s*(Acompanhar pedido:?)?\s*/i, '')
+  } else if (/prazo urgente/i.test(m)) {
+    titulo = 'Prazo urgente ⏰'
+  } else if (/insatisfeito/i.test(m)) {
+    titulo = 'Cliente insatisfeito ⚠️'
+  } else if (setor) {
+    titulo = `Atendimento: ${setor}`
+  }
+  m = m.replace(/^\[[^\]]+\]\s*/, '')
+  const doOrcamento = pedido ? `${pedido.produto ?? 'orçamento'} · ${brl(pedido.valor)}` : ''
+  const textoPedido = [m, doOrcamento && !m.includes(brl(pedido!.valor)) ? doOrcamento : ''].filter(Boolean).join(' · ') || 'sem orçamento fechado'
+  return { titulo, pedido: textoPedido, pagamento, pendencias: pend.length ? pend.join('; ') : 'nenhuma' }
+}
+
+// The attendant's WhatsApp as a button that opens the chat there (asked on
+// 13/12). WhatsApp sends one link button per message, with no reply buttons
+// beside it. Falls back to plain text with the link when refused.
+async function enviarBotaoAtendente(chatId: string, texto: string, replyTo?: string): Promise<boolean> {
+  if (!ATENDENTE_WHATSAPP) return false
+  const url = `https://wa.me/${ATENDENTE_WHATSAPP}?text=${encodeURIComponent('Olá! Vim pelo atendimento da Sophia, no WhatsApp da Quick Gráfica.')}`
+  const body: Record<string, unknown> = {
+    messaging_product: 'whatsapp',
+    to: chatId,
+    type: 'interactive',
+    interactive: {
+      type: 'cta_url',
+      body: { text: clampBody(texto) },
+      action: { name: 'cta_url', parameters: { display_text: 'Falar com atendente', url } },
+    },
+  }
+  if (replyTo) body.context = { message_id: replyTo }
+  const r = await waApi('/messages', body)
+  if (r.ok) {
+    const wamid = (r.data as { messages?: Array<{ id: string }> }).messages?.[0]?.id
+    logMessage({ direction: 'out', chatId, text: `${texto}\n[botão: Falar com atendente → WhatsApp do atendente]`, timestamp: Date.now(), wamid })
+    return true
+  }
+  console.error('atendente: botão de link recusado, indo de texto:', JSON.stringify(r.data).slice(0, 300))
+  const t = await sendText(chatId, `${texto}\n\nÉ só tocar aqui pra falar com o atendente: ${url}`, replyTo)
+  return t.ok
 }
 
 // "Não quero mais", "desisti", "cancela o pedido" — não pega "vou pensar"
@@ -4367,6 +4559,19 @@ async function handleWizardTap(chatId: string, id: string, replyTo?: string, pus
       await sendText(chatId, 'Claro! Me conta o que você precisa que eu já vejo pra você. 🙂', replyTo)
       return
     }
+    // 13/12: the three buttons under the opening greeting.
+    if (id === 'wiz|montar') {
+      logMessage({ direction: 'in', chatId, text: '🛒 Cliente tocou em "Montar pedido agora"', timestamp: Date.now() })
+      novoItemEm.set(chatId, Date.now())
+      await perguntarProduto(chatId, 'Ótimo! O que você quer fazer?', replyTo)
+      return
+    }
+    if (id === 'wiz|acompanhar') {
+      logMessage({ direction: 'in', chatId, text: '📦 Cliente tocou em "Acompanhar pedido"', timestamp: Date.now() })
+      acompanhandoPedido.set(chatId, Date.now())
+      await sendText(chatId, 'Claro! Me passa o número do pedido ou o nome em que ele foi feito, que eu já passo pra equipe ver como está. 🙂', replyTo)
+      return
+    }
     // Asking for a human and being told "tell me, I'll help you here" is the
     // one answer this button must never give. It says the request reached a
     // person, and flags the conversation so the team finds it in /dashboard.
@@ -4374,11 +4579,18 @@ async function handleWizardTap(chatId: string, id: string, replyTo?: string, pus
       const quando = horarioDeAtendimento()
         ? 'alguém te responde por aqui mesmo'
         : `${emRecesso() ? 'estamos em férias coletivas, e' : 'agora estamos fora do horário, e'} eles te respondem por aqui ${proximaAbertura()}`
-      await sendText(
-        chatId,
-        `Claro! Já avisei a equipe e ${quando}. Se quiser adiantar, pode deixar sua dúvida escrita que eles já leem junto. 🙂`,
-        replyTo,
-      )
+      // 13/12: the button now opens the attendant's own WhatsApp. The team is
+      // still alerted, and the customer can keep writing here as well.
+      const foiPeloBotao = horarioDeAtendimento()
+        ? await enviarBotaoAtendente(chatId, 'Claro! Toque no botão abaixo pra falar direto com o nosso atendente no WhatsApp dele. 🙂', replyTo)
+        : false
+      if (!foiPeloBotao) {
+        await sendText(
+          chatId,
+          `Claro! Já avisei a equipe e ${quando}. Se quiser adiantar, pode deixar sua dúvida escrita que eles já leem junto. 🙂`,
+          replyTo,
+        )
+      }
       logMessage({
         direction: 'in',
         chatId,
@@ -4447,6 +4659,8 @@ async function handleWizardTap(chatId: string, id: string, replyTo?: string, pus
         seq,
         pushName,
       )
+      itensDoPedido.delete(chatId)
+      novoItemEm.delete(chatId)
       return
     }
     if (id.startsWith('wiz|opt|')) {
@@ -5022,7 +5236,10 @@ async function sendAiOptions(
     // wants an image on every card). The shop's own logo stands in for it, as
     // long as most models do have their photo.
     const comFoto = achadas.filter(Boolean).length
-    const imagens = comFoto >= Math.ceil(opcoes.length / 2) ? achadas.map((u) => u ?? IMAGEM_PADRAO_CARROSSEL) : achadas
+    // 13/12: Banner/Wind Banner/Porta Banner had 1 photo out of 3 and the
+    // carousel fell back to buttons. One real photo is enough now: the logo
+    // covers the rest.
+    const imagens = comFoto >= 1 ? achadas.map((u) => u ?? IMAGEM_PADRAO_CARROSSEL) : achadas
     if (imagens.every(Boolean)) {
       const carrossel = await sendCarousel(
         chatId,
@@ -5459,6 +5676,7 @@ function runAiTool(tu: Anthropic.Messages.ToolUseBlock, chatId: string, pushName
         anotarPendencia(chatId, motivo, pushName)
         return 'Anotado pra equipe (vai junto no aviso do pedido). Diga ao cliente numa frase que a equipe confirma isso por aqui mesmo.'
       }
+      if (/prazo urgente/i.test(motivo) && horarioDeAtendimento()) ofertarAtendente.add(chatId)
       void avisarEquipe(chatId, pushName, [setor && `[${setor}]`, motivo].filter(Boolean).join(' ') || undefined, setor)
       return `Equipe avisada${setor ? ` (setor: ${setor})` : ''}. Diga ao cliente numa frase que já avisou e que respondem por aqui mesmo.`
     }
@@ -5817,7 +6035,118 @@ function carrosselDeAbertura(texto: string): (typeof CARROSSEL_ABERTURA)[number]
   return fam
 }
 
-async function handleWithAI(
+// --- Item novo, carrinho do pedido e acompanhamento (13/12) ---
+//
+// On 13/12 an order of stickers + a banner closed with the banner alone: the
+// sticker quote had fallen out of the 20-message history and the model
+// "corrected" the total without it. When the customer starts another item,
+// the last quote is kept here and goes into every turn until the order
+// closes. "Novo pedido"/"mais um item" also start the product question again
+// with the carousel, from here, with no model call (on 13/12 the model called
+// chamar_equipe on "Novo pedido" and wrote "já avisei a equipe").
+const NOVO_ITEM = /novo pedido|mais um item|incluir mais|outro (item|produto)|adicionar (mais|outro)|mais (um|algum) produto/i
+const PERGUNTA_PROXIMO_ITEM = /pr[oó]ximo item|que mais|qual (o )?(outro|pr[oó]ximo) produto|o que (mais )?voc[eê] (precisa|quer)/i
+const NOVO_ITEM_TTL_MS = 20 * 60 * 1000
+const novoItemEm = new Map<string, number>()
+const acompanhandoPedido = new Map<string, number>()
+const itensDoPedido = new Map<string, { itens: string[]; at: number }>()
+const ofertarAtendente = new Set<string>()
+const PALAVRAS_SO_ITEM_NOVO = new Set(
+  'quero queria gostaria vou fazer um uma sim ok beleza por favor pfv tambem e o a eu preciso de mais no na pedido item novo incluir adicionar outro produto agora isso so entao vamos la bora'.split(' '),
+)
+
+function ultimaSaidaAntes(chatId: string, seq: number): LogEntry | undefined {
+  return log.filter((e) => e.chatId === chatId && e.direction === 'out' && (e.seq ?? 0) < seq).pop()
+}
+function comecaItemNovo(chatId: string, userText: string, seq: number): boolean {
+  if (NOVO_ITEM.test(userText)) return true
+  const ultima = ultimaSaidaAntes(chatId, seq)
+  if (!ultima) return false
+  const q = ultimaPergunta(ultima.text)
+  return PERGUNTA_PROXIMO_ITEM.test(q) || (PERGUNTA_MAIS_ALGO.test(q) && /R\$\s*\d/.test(ultima.text))
+}
+// "Quero mais um item", "Novo pedido": no product named yet.
+function soPedeItemNovo(userText: string): boolean {
+  if (!NOVO_ITEM.test(userText)) return false
+  return normalize(userText)
+    .replace(/[^a-z0-9 ]/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean)
+    .every((w) => PALAVRAS_SO_ITEM_NOVO.has(w))
+}
+function novoItemRecente(chatId: string): boolean {
+  const t = novoItemEm.get(chatId)
+  return !!t && Date.now() - t < NOVO_ITEM_TTL_MS
+}
+function guardarItemDoPedido(chatId: string, seq: number): void {
+  const orc = log
+    .filter((e) => e.chatId === chatId && e.direction === 'out' && (e.seq ?? 0) < seq && /R\$\s*\d/.test(e.text) && /resumo|valor|total|fica(m)?\b/i.test(e.text))
+    .pop()
+  if (!orc) return
+  // A quote of an order that already closed is not part of the next one.
+  if ((recentlyClosed.get(chatId) ?? 0) > orc.timestamp) return
+  const texto = orc.text.replace(/\n{2,}/g, '\n').trim().slice(0, 500)
+  const atual = itensDoPedido.get(chatId)
+  let itens = atual && Date.now() - atual.at < NOVA_CONVERSA_GAP_MS ? atual.itens : []
+  // A summary already lists every item: it replaces what was kept.
+  if (/resumo do pedido/i.test(texto)) itens = []
+  if (!itens.includes(texto)) itens.push(texto)
+  itensDoPedido.set(chatId, { itens: itens.slice(-6), at: Date.now() })
+  console.log(`pedido: ${itens.length} item(ns) guardado(s) pro resumo final (chatId=${chatId})`)
+}
+function itensDoPedidoContext(chatId: string): string | undefined {
+  const c = itensDoPedido.get(chatId)
+  if (!c || Date.now() - c.at > NOVA_CONVERSA_GAP_MS) return undefined
+  return (
+    'Itens já orçados neste pedido — continuam no pedido mesmo que tenham saído do histórico. Não refaça nem tire nenhum: ' +
+    'no resumo final liste todos, cada um com o seu valor, junto com o item novo, e some o total.\n' +
+    c.itens.map((t, i) => `Orçamento ${i + 1}: ${t}`).join('\n')
+  )
+}
+
+async function perguntarProduto(chatId: string, pergunta: string, replyTo?: string): Promise<void> {
+  await sendAiOptions(
+    chatId,
+    {
+      pergunta,
+      opcoes: [
+        { titulo: 'Cartão de visita', valor: 'Cartão de visita' },
+        { titulo: 'Panfleto', valor: 'Panfleto' },
+        { titulo: 'Adesivo', valor: 'Adesivo' },
+        { titulo: 'Banner', valor: 'Banner' },
+        { titulo: 'Outro produto', valor: 'Quero um outro tipo de produto' },
+      ],
+    },
+    replyTo,
+  )
+}
+
+// Asked on 13/12: right after the product, the deadline — with a date that
+// cannot be made, the customer gets the attendant at once.
+const PRAZO_NA_CONVERSA = /\bhoje\b|amanh|depois de amanh|semana que vem|urgente|\bdia \d|\d{1,2}\/\d{1,2}|prazo/i
+async function perguntarPrazo(chatId: string): Promise<void> {
+  await sendAiOptions(chatId, {
+    pergunta: 'Pra quando você precisa?',
+    opcoes: [
+      { titulo: 'Prazo normal', valor: 'Pode ser no prazo normal', descricao: 'No prazo de produção do produto' },
+      { titulo: 'Sem pressa', valor: 'Não tenho pressa', descricao: 'Pode ser depois do prazo normal' },
+      { titulo: 'É urgente', valor: 'É urgente, preciso antes do prazo normal', descricao: 'Preciso antes do prazo normal' },
+      { titulo: 'Outra data', valor: 'Tenho uma data, vou te dizer o dia', descricao: 'Vou dizer o dia' },
+    ],
+  })
+}
+
+async function handleWithAI(chatId: string, wamid: string, userText: string, seq: number, pushName?: string): Promise<void> {
+  ofertarAtendente.delete(chatId)
+  await handleWithAIInterno(chatId, wamid, userText, seq, pushName)
+  // A deadline the shop can hardly make (chamar_equipe "prazo urgente"): the
+  // attendant button goes right under Sophia's answer.
+  if (ofertarAtendente.delete(chatId)) {
+    await enviarBotaoAtendente(chatId, 'Se preferir, já fala direto com o nosso atendente pra ver esse prazo:')
+  }
+}
+
+async function handleWithAIInterno(
   chatId: string,
   wamid: string,
   userText: string,
@@ -5869,6 +6198,41 @@ async function handleWithAI(
     if (!buttons.ok) await sendText(chatId, 'Posso fechar o pedido? É só me confirmar. 🙂')
     return
   }
+  // 13/12: the answer to "Acompanhar pedido" goes to the team, no model call.
+  {
+    const desde = acompanhandoPedido.get(chatId)
+    if (desde !== undefined) {
+      acompanhandoPedido.delete(chatId)
+      if (Date.now() - desde < 30 * 60 * 1000 && !temMidiaPendente(chatId)) {
+        void avisarEquipe(chatId, pushName, `📦 Acompanhar pedido: ${userText.trim().slice(0, 100)}`, 'acompanhar')
+        const quando = horarioDeAtendimento() ? 'já já te respondem por aqui' : `te respondem por aqui ${proximaAbertura()}`
+        await sendText(chatId, `Prontinho! Passei pra equipe e ${quando} com a situação do seu pedido. 🙂`)
+        return
+      }
+    }
+  }
+  if (comecaItemNovo(chatId, userText, seq)) {
+    guardarItemDoPedido(chatId, seq)
+    novoItemEm.set(chatId, Date.now())
+    if (soPedeItemNovo(userText)) {
+      console.log(`ai: item novo sem produto — lista de produtos sem chamar a IA (chatId=${chatId})`)
+      const nome = primeiroNome(clientes[chatId]?.nome || pushName)
+      await perguntarProduto(chatId, `Beleza${nome ? `, ${nome}` : ''}! Qual o próximo item?`)
+      return
+    }
+  }
+  // Tapped a model in the opening carousel: the deadline comes next (asked
+  // on 13/12), unless it was already said or this item joins an order that
+  // has one.
+  if (
+    CARROSSEL_ABERTURA.some((f) => f.opcoes.some((o) => o.produto === userText.trim())) &&
+    !itensDoPedidoContext(chatId) &&
+    !log.some((e) => e.chatId === chatId && e.direction === 'in' && (e.seq ?? 0) < seq && Date.now() - e.timestamp < NOVA_CONVERSA_GAP_MS && PRAZO_NA_CONVERSA.test(e.text))
+  ) {
+    console.log(`ai: modelo escolhido no carrossel — pergunta de prazo sem chamar a IA (chatId=${chatId})`)
+    await perguntarPrazo(chatId)
+    return
+  }
   // A bare greeting that opens a conversation gets the greeting back, from
   // here — no model call. Asked for on 17/11: "Olá, Túlio, tudo bem? Em que
   // posso te ajudar hoje?", not a recap of last week's order. Skipped when the
@@ -5883,13 +6247,22 @@ async function handleWithAI(
       ? `${abre}${nome ? `, ${nome}` : ''}, tudo bem? Eu sou a Sophia, assistente virtual da Quick Gráfica 🤖 Em que posso te ajudar hoje? Se em algum momento quiser falar com alguém da nossa equipe, é só pedir. 😊`
       : `${abre}${nome ? `, ${nome}` : ''}, tudo bem? Em que posso te ajudar hoje? 😊`
     console.log(`ai: saudação de início de conversa respondida sem chamar a IA (chatId=${chatId})`)
+    // 13/12: the same greeting, with the three ways to go on as buttons.
+    const comBotoes = await sendButtons(chatId, texto, [
+      { id: 'wiz|montar', title: 'Montar pedido agora' },
+      { id: 'wiz|human', title: 'Falar com atendente' },
+      { id: 'wiz|acompanhar', title: 'Acompanhar pedido' },
+    ])
+    if (comBotoes.ok) return
     const sent = await sendText(chatId, texto)
     if (!sent.ok) console.error('ai: send failed:', sent.data)
     return
   }
   {
     const abertura = carrosselDeAbertura(userText)
-    if (abertura && buildHistory(chatId, seq).length <= 2 && !anuncioContext(chatId) && !temMidiaPendente(chatId)) {
+    const itemNovo = novoItemRecente(chatId)
+    if (abertura && (buildHistory(chatId, seq).length <= 2 || itemNovo) && !anuncioContext(chatId) && !temMidiaPendente(chatId)) {
+      novoItemEm.delete(chatId)
       console.log(`ai: carrossel de abertura sem chamar a IA — "${abertura.pergunta}" (chatId=${chatId})`)
       // A próxima resposta já vai no modelo principal (Haiku): a abertura,
       // que era o motivo do Sonnet, foi feita aqui.
@@ -5905,6 +6278,8 @@ async function handleWithAI(
   // saem (a Sophia pergunta o motivo, pelas instruções). Irritado → a equipe
   // é avisada na hora, sem esperar o cliente pedir.
   if (DESISTIU.test(userText)) {
+    itensDoPedido.delete(chatId)
+    novoItemEm.delete(chatId)
     const descartadas = tirarPendencias(chatId)
     const lembrete = lembretesEquipe.get(chatId)
     if (lembrete) {
@@ -5967,6 +6342,8 @@ async function handleWithAI(
     }
     const memoria = clienteContext(chatId)
     if (memoria) extras.push({ type: 'text', text: memoria })
+    const carrinho = itensDoPedidoContext(chatId)
+    if (carrinho) extras.push({ type: 'text', text: carrinho })
     const anuncio = anuncioContext(chatId)
     if (anuncio) extras.push({ type: 'text', text: anuncio })
     const system = extras.length ? [...base, ...extras] : base

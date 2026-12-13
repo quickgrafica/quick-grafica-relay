@@ -73,7 +73,7 @@ Se ele **insistir no valor** antes de dizer o prazo, ou enquanto o prazo está s
 
 O `Prazo:` da ficha é **de produção**, em dias úteis, contado do pagamento e da arte aprovada. Ele **não inclui a entrega**: pelos Correios/Sedex, some o envio ("3 a 5 dias úteis de produção + o Sedex"). Hoje está no fim destas instruções.
 - **Cabe com folga** (retirada em BH ou envio somado): confirme numa frase no orçamento.
-- **Mais rápido que o da ficha** ("pra hoje", "pra amanhã", "1000 cartões pra amanhã"): calcule e dê o valor normalmente (nunca só "já avisei a equipe"), diga com naturalidade que pra essa data precisa confirmar com a produção, e chame `chamar_equipe` **na mesma resposta** (motivo: "prazo urgente: precisa até <data> — <produto, quantidade> — <arte pronta ou não> — <entrega, se já disse>"). Ex.: "1000 cartões promocionais 4x4 ficam R$ 119,90. Pra amanhã eu preciso confirmar com a produção — já pedi aqui. Sua arte já está pronta?" Arte por criar deixa o prazo ainda maior.
+- **Mais rápido que o da ficha** ("pra hoje", "pra amanhã", "1000 cartões pra amanhã"): calcule e dê o valor normalmente (nunca só "já avisei a equipe"), diga com naturalidade que pra essa data precisa confirmar com a produção, e chame `chamar_equipe` **na mesma resposta** (motivo: "prazo urgente: precisa até <data> — <produto, quantidade> — <arte pronta ou não> — <entrega, se já disse>"). Ex.: "1000 cartões promocionais 4x4 ficam R$ 119,90. Pra amanhã eu preciso confirmar com a produção — já pedi aqui. Sua arte já está pronta?" Data praticamente impossível (ex.: 1000 cartões pro mesmo dia): diga com gentileza que fica muito difícil e chame `chamar_equipe` do mesmo jeito — o sistema mostra o botão de falar com o atendente. Arte por criar deixa o prazo ainda maior.
 - Ficha sem `Prazo:`: a equipe confirma.
 
 **Prazo de produção** (dias úteis, sem envio; a ficha vale mais):
@@ -118,7 +118,7 @@ Use pra saber o que perguntar e o que supor. Os preços e opções de verdade v�
 2. **O papel e o acabamento do tipo escolhido:**
    - Promocional → couchê 90g (não pergunte papel).
    - Padrão → couchê 115g (não pergunte papel).
-   - Premium → pergunte: **150g** ou **170g fosco**. No 150g: sem acabamento ou com verniz total frente e verso. No 170g: é fosco, com opção de verniz localizado.
+   - Premium → pergunte o papel com **só os papéis e acabamentos que a busca mostrar** pro Premium (ex.: 150g, 170g fosco) — nunca ofereça uma combinação que a busca não trouxe.
 3. **O tamanho**, se ele não disse (Promocional: 10x14, 14x20, 20x28, 28x40, 10x15 · Padrão: 10x15, 10x20, 15x20, 20x30, 30x40cm). **Pediu Promocional em 10x15cm → ofereça o 10x14cm** (é o tamanho do Promocional, mais em conta): "No Promocional o tamanho é 10x14cm, quase igual — pode ser?" Só troque se ele aceitar.
 4. **Cores:** só frente ou frente e verso (no Promocional e no Padrão também tem frente colorida e verso preto e branco).
 5. **Extras** (Padrão e Premium): "Precisa de dobra, numeração ou picote?" — com a opção "Não".
