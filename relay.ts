@@ -4049,7 +4049,7 @@ function avisoRecesso(agora = new Date()): string | undefined {
     `Férias coletivas: a Quick para de ${r.inicio} a ${r.fim} e volta em ${r.volta}. ` +
     `Nesse período não há produção, retirada nem resposta da equipe — você continua atendendo, cotando e fechando. ` +
     `O prazo de produção só conta dias úteis fora das férias: o último dia de produção é ${r.ultimoDiaUtil}; ` +
-    `o que não ficar pronto até lá sai depois da volta. Diga isso ao passar o prazo.`
+    `o que não ficar pronto até lá sai depois da volta. O que ficar pronto até ${r.ultimoDiaUtil} pode ser retirado ou enviado até esse dia. Diga isso ao passar o prazo.`
   )
 }
 
@@ -4589,6 +4589,22 @@ function perguntaPadrao(texto: string): { intro: string; pergunta: string; opcoe
   if (/tem (a |sua )?arte|arte (j[aá] )?(est[aá] )?pront|arte pronta/i.test(q)) {
     return { intro, pergunta: q, opcoes: [op('Sim, já tenho', 'Sim, a arte já está pronta'), op('Ainda não tenho', 'Ainda não tenho a arte')] }
   }
+  // Asked on 13/12: "pra quando você precisa?" goes with options too — the
+  // product's normal deadline first, then no rush, urgent and another date.
+  // Not when the same question also asks the quantity or the size.
+  if (/pra quando|para quando|qual (o |seria o )?prazo|quando (voc[eê] )?precisa/i.test(q) && !/quant|tamanho|medida|modelo|tipo/i.test(q)) {
+    const dias = texto.match(/\d+\s*(?:a|-|–)\s*\d+\s*dias?\s*[úu]teis|\d+\s*dias?\s*[úu]teis/i)?.[0]
+    return {
+      intro,
+      pergunta: q,
+      opcoes: [
+        op('Prazo normal', `Pode ser no prazo normal${dias ? ` (${dias})` : ''}`, dias ? `Pronto em ${dias}` : 'No prazo de produção do produto'),
+        op('Sem pressa', 'Não tenho pressa', 'Pode ser depois do prazo normal'),
+        op('É urgente', 'É urgente, preciso antes do prazo normal', 'Preciso antes do prazo normal'),
+        op('Outra data', 'Tenho uma data, vou te dizer o dia', 'Vou dizer o dia'),
+      ],
+    }
+  }
   if (/receber|entrega|retira/i.test(q) && !/R\$/.test(q)) {
     return {
       intro,
@@ -4785,6 +4801,16 @@ function fotoCombina(url: string, titulo: string): boolean {
   return palavras.length === 0 || palavras.some((w) => arquivo.includes(w))
 }
 
+// The catalog product a carousel card stands for (its normalised title), found
+// the same way imagemDoProduto looks for the photo. undefined = no product by
+// that name (an option or a made-up title, not a model).
+function produtoDoCard(titulo: string): string | undefined {
+  const chave = chaveTitulo(titulo)
+  if (!chave) return undefined
+  const titulos = CATALOG_ENTRIES.filter((e) => e.api).map((e) => chaveTitulo(e.api!.titulo))
+  return titulos.find((t) => t === chave) ?? titulos.find((t) => t.includes(chave))
+}
+
 async function imagemDoProduto(titulo: string): Promise<string | undefined> {
   const chave = chaveTitulo(titulo)
   if (!chave) return undefined
@@ -4926,7 +4952,9 @@ async function sendAiOptions(
   // Except when the description is the size or the sheet count (28/11:
   // envelope types went out without their sizes, blocks without "50 folhas").
   const descricaoUtil = (d?: string) => !!d && !/R\$|\+\s*\d/.test(d) && /\d+\s*x\s*\d+|\d+\s*(cm|mm|g|folhas?|fls|p[aá]ginas?|vias?)\b/i.test(d)
-  if (!ehEntrega) for (const o of opcoes) if (!descricaoUtil(o.descricao)) o.descricao = undefined
+  // The deadline list (13/12) keeps them too: "Pronto em 2 a 3 dias úteis".
+  const ehPrazo = opcoes.some((o) => /^prazo normal$/i.test(o.titulo))
+  if (!ehEntrega && !ehPrazo) for (const o of opcoes) if (!descricaoUtil(o.descricao)) o.descricao = undefined
 
   // Asking a question with no options at all would end the turn in silence,
   // since the model is told to write nothing else after calling this tool.
@@ -4947,7 +4975,18 @@ async function sendAiOptions(
 
   // Models with a photo each → carousel. All or nothing: WhatsApp wants an image
   // on every card, so one model without a photo sends the usual buttons/list.
-  if (opcoes.length >= 2 && opcoes.length <= 10 && opcoes.every((o) => o.produto)) {
+  // 13/12: "Logo colorido" / "Logo P&B" went as a carousel, but they are the
+  // colour option of ONE product (Papel Seda Personalizado, one photo): the
+  // first card got the product photo (black logos) and the second, matching
+  // no product, the shop logo in colour — it read as swapped photos. A card
+  // that is not its own product in the catalog means this is an option, not
+  // a choice of models: buttons/list instead.
+  const chavesCards = opcoes.map((o) => (o.produto ? produtoDoCard(o.produto) : undefined))
+  const modelosDistintos = chavesCards.every(Boolean) && new Set(chavesCards).size === opcoes.length
+  if (opcoes.every((o) => o.produto) && !modelosDistintos) {
+    console.log(`carrossel: opções do mesmo produto ou sem cadastro (${opcoes.map((o) => o.produto).join(' | ').slice(0, 200)}) — indo de botões/lista`)
+  }
+  if (opcoes.length >= 2 && opcoes.length <= 10 && modelosDistintos) {
     // A mesma foto em dois cards (Caneca Mágica = Caneca Alça Colorida) é
     // erro de cadastro: só o primeiro fica com ela, o outro vai com o logo.
     const vistas = new Set<string>()
