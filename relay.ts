@@ -239,7 +239,11 @@ console.log(`ai: modelo ${AI_MODEL}`)
 // (28/11: no carousel, text instead of buttons). Asked for on 28/11: Sonnet
 // opens, Haiku carries on. AI_MODEL_INICIO / AI_TURNOS_INICIO in Railway
 // change it; AI_MODEL_INICIO=nenhum turns it off.
-const AI_MODEL_INICIO = env('AI_MODEL_INICIO') === 'nenhum' ? '' : env('AI_MODEL_INICIO') || (AI_MODEL.includes('haiku') ? 'claude-sonnet-5-5' : '')
+// 13/12: opt-in only. It used to switch itself on whenever AI_MODEL was a
+// Haiku, so a missing AI_MODEL_INICIO brought Sonnet back silently — on 09/12
+// the two Sonnet opening calls were 92% of that conversation's cost, and the
+// model switch also paid a second cold cache write of the ~21k-token prefix.
+const AI_MODEL_INICIO = ['', 'nenhum'].includes(env('AI_MODEL_INICIO')) ? '' : env('AI_MODEL_INICIO')
 const AI_TURNOS_INICIO = Math.max(0, Number(env('AI_TURNOS_INICIO') || 2))
 const SESSAO_NOVA_MS = 2 * 60 * 60 * 1000
 if (AI_MODEL_INICIO && AI_MODEL_INICIO !== AI_MODEL) console.log(`ai: abertura com ${AI_MODEL_INICIO} (${AI_TURNOS_INICIO} turnos), depois ${AI_MODEL}`)
@@ -1187,6 +1191,40 @@ function calcularMetroQuadrado(produto: string, larguraCm: number, alturaCm: num
   return `Produto: ${alvo.p.titulo}${alvo.p.formato ? ` (${alvo.p.formato})` : ''}\n${q.texto}${aviso}${semOpcao}`
 }
 
+// Quantity discounts of a per-unit product (Apostila, Etiqueta Escolar) sit in
+// the same shop-wide `regras` table as the m² ones, keyed by product id. Until
+// 13/12 the live path ignored them: Apostila was R$ 0,30/un at any quantity,
+// while the site (and the old snapshot) give R$ 0,15/un from 500un — Sophia
+// quoted 500 apostilas at double. The steps become per-unit bands here, so
+// search, comparar_precos and the anomaly check all see the real price.
+// desconto_tipo as in m2Descontado: 1 = reais off each unit, else percent.
+function faixasComDesconto(p: ApiProduct, base: number): PriceTier[] {
+  const regras = (p.preco as unknown as Record<string, unknown>)?.regras
+  const linhas = Array.isArray(regras) ? (regras as Array<Record<string, unknown>>) : []
+  const doProduto = (id: number | undefined) =>
+    id == null
+      ? []
+      : linhas
+          .filter((r) => Number(r?.produto) === Number(id))
+          .map((r) => ({ apartir: toNumber(r.apartir), tipo: toNumber(r.desconto_tipo), valor: toNumber(r.desconto_valor) }))
+          .filter((d) => Number.isFinite(d.apartir) && d.apartir > 1 && Number.isFinite(d.valor) && d.valor > 0)
+  let descontos = doProduto(p.id)
+  if (!descontos.length) descontos = doProduto(p.pai)
+  descontos.sort((a, b) => a.apartir - b.apartir)
+  const out: PriceTier[] = []
+  let inicio = 1
+  let preco = base
+  for (const d of descontos) {
+    const novo = d.tipo === 1 ? base - d.valor : base * (1 - d.valor / 100)
+    if (!(novo > 0) || d.apartir <= inicio) continue
+    out.push({ min: inicio, max: Math.ceil(d.apartir) - 1, price: preco, perUnit: true })
+    inicio = Math.ceil(d.apartir)
+    preco = Math.round(novo * 10000) / 10000
+  }
+  out.push({ min: inicio, max: Number.MAX_SAFE_INTEGER, price: preco, perUnit: true })
+  return out
+}
+
 // The quantity tiers, cleaned and ordered, whatever container they arrived in.
 // m²-priced products have no quantity tiers — their price is m2Config().
 function priceTiers(p: ApiProduct): PriceTier[] {
@@ -1200,7 +1238,7 @@ function priceTiers(p: ApiProduct): PriceTier[] {
     // A single unit price sitting next to the discount table (Apostila,
     // Etiqueta Escolar): preco_atual with no qtde means "per unit".
     if (isRuleObject && t.qtde == null && Number.isFinite(toNumber(t.preco_atual)) && toNumber(t.preco_atual) > 0) {
-      out.push({ min: 1, max: Number.MAX_SAFE_INTEGER, price: toNumber(t.preco_atual), perUnit: true })
+      out.push(...faixasComDesconto(p, toNumber(t.preco_atual)))
       continue
     }
 
