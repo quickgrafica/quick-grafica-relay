@@ -3043,6 +3043,33 @@ try {
 // stay strictly increasing across restarts.
 let logSeq = log.reduce((max, e) => (typeof e.seq === 'number' && e.seq > max ? e.seq : max), 0)
 
+// Copy of each message in the deploy logs, so a conversation can be reviewed
+// from Railway without prints. CPF/CNPJ, e-mail and phone numbers are masked,
+// and the chat is shown as a short code instead of the customer's number.
+function mascararDados(texto: string): string {
+  return texto
+    .replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, '[e-mail]')
+    .replace(/wa\.me\/\d+/g, 'wa.me/[telefone]')
+    .replace(/\b\d{2}\.?\d{3}\.?\d{3}\/?\d{4}-?\d{2}\b/g, '[CNPJ]')
+    .replace(/\b\d{3}\.\d{3}\.\d{3}-\d{2}\b/g, '[CPF]')
+    .replace(/\b\d{10,13}\b/g, '[número]')
+    .replace(/\+?\(?\d{2,3}\)?[\s.-]?\d{4,5}[\s.-]?\d{4}\b/g, '[telefone]')
+}
+
+function codigoDaConversa(chatId: string): string {
+  return createHash('sha256').update(chatId).digest('hex').slice(0, 6)
+}
+
+function registrarNoLog(entry: LogEntry): void {
+  try {
+    const quem = entry.direction === 'in' ? 'cliente' : entry.origem === 'eco' ? 'equipe' : entry.origem === 'sombra' ? 'sophia(sombra)' : 'sophia'
+    const texto = mascararDados(String(entry.text ?? '')).replace(/\s*\n\s*/g, ' ⏎ ').slice(0, 1500)
+    console.log(`conversa #${codigoDaConversa(entry.chatId)} ${quem}: ${texto}`)
+  } catch {
+    // nunca deixa o registro atrapalhar o atendimento
+  }
+}
+
 // Returns the entry's sequence number, which callers pass to buildHistory as
 // "everything written before this message".
 function logMessage(entry: LogEntry): number {
@@ -3052,6 +3079,7 @@ function logMessage(entry: LogEntry): number {
   if (entry.direction === 'out' && entry.origem !== 'eco' && emSombra(entry.chatId)) entry.origem = 'sombra'
   entry.seq = ++logSeq
   log.push(entry)
+  registrarNoLog(entry)
   if (log.length > MAX_LOG) {
     log = log.slice(log.length - MAX_LOG)
   }
@@ -4303,7 +4331,9 @@ const MODELO_AVISO_V2: ModeloAviso = {
     'Aviso da Sophia: {{1}}\n\n' +
     '👤 Cliente: {{2}}\n📞 Telefone: {{3}}\n\n' +
     '🧾 Pedido: {{4}}\n💳 Pagamento: {{5}}\n📌 Pendências: {{6}}\n\n' +
-    'Responder ao cliente: {{7}}',
+    'Responder ao cliente: {{7}}\n\n' +
+    // A Meta recusa modelo que começa ou termina com variável (erro 2388299).
+    'Aviso automático da Sophia.',
   exemplo: ['Pedido fechado ✅', 'Maria Silva', '(31) 99999-0000', '1000 cartões de visita · R$ 198,00', 'Pix', 'criação de arte', 'https://wa.me/5531999990000'],
 }
 
