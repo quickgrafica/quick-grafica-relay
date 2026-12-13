@@ -2869,7 +2869,7 @@ const AI_TOOLS: Anthropic.Messages.Tool[] = [
   {
     name: 'oferecer_fechamento',
     description:
-      'Manda os botões "✅ Fechar pedido / ✏️ Ajustar pedido / 💬 Falar com equipe" depois da sua mensagem. Só quando o orçamento está completo e ele já disse que não precisa de mais nada; nunca junto de uma pergunta de verdade.',
+      'Manda os botões "✅ Fechar pedido / ✏️ Ajustar pedido / Falar com atendente" depois da sua mensagem. Só quando o orçamento está completo e ele já disse que não precisa de mais nada; nunca junto de uma pergunta de verdade.',
     input_schema: {
       type: 'object',
       properties: {
@@ -4168,7 +4168,9 @@ function avisoRecesso(agora = new Date()): string | undefined {
     `Férias coletivas: a Quick para de ${r.inicio} a ${r.fim} e volta em ${r.volta}. ` +
     `Nesse período não há produção, retirada nem resposta da equipe — você continua atendendo, cotando e fechando. ` +
     `O prazo de produção só conta dias úteis fora das férias: o último dia de produção é ${r.ultimoDiaUtil}; ` +
-    `o que não ficar pronto até lá sai depois da volta. O que ficar pronto até ${r.ultimoDiaUtil} pode ser retirado ou enviado até esse dia. Diga isso ao passar o prazo.`
+    `o que não ficar pronto até lá sai depois da volta. O que ficar pronto até ${r.ultimoDiaUtil} pode ser retirado ou enviado até esse dia. ` +
+    `Ao passar o prazo: se a produção cabe até ${r.ultimoDiaUtil}, diga só a data em que fica pronto (ex.: "até qui, 17/12"), sem falar das férias; ` +
+    `fale das férias só quando não couber, numa frase clara, dizendo que fica pronto a partir de ${r.volta}.`
   )
 }
 
@@ -4611,9 +4613,14 @@ async function handleWizardTap(chatId: string, id: string, replyTo?: string, pus
         : `${emRecesso() ? 'estamos em férias coletivas, e' : 'agora estamos fora do horário, e'} eles te respondem por aqui ${proximaAbertura()}`
       // 13/12: the button now opens the attendant's own WhatsApp. The team is
       // still alerted, and the customer can keep writing here as well.
-      const foiPeloBotao = horarioDeAtendimento()
-        ? await enviarBotaoAtendente(chatId, 'Claro! Toque no botão abaixo pra falar direto com o nosso atendente no WhatsApp dele. 🙂', replyTo)
-        : false
+      // 13/12 20h38: off hours it still sends the link, saying when he answers.
+      const foiPeloBotao = await enviarBotaoAtendente(
+        chatId,
+        horarioDeAtendimento()
+          ? 'Claro! Toque no botão abaixo pra falar direto com o nosso atendente no WhatsApp dele. 🙂'
+          : `Claro! Toque no botão abaixo pra falar com o nosso atendente no WhatsApp dele. ${emRecesso() ? 'Estamos em férias coletivas, e ele' : 'Agora estamos fora do horário, e ele'} responde ${proximaAbertura()}. 🙂`,
+        replyTo,
+      )
       if (!foiPeloBotao) {
         await sendText(
           chatId,
@@ -4784,7 +4791,7 @@ function offersOrderButtons(chatId: string, pergunta?: string): Promise<{ ok: bo
   return sendButtons(chatId, body, [
     { id: 'wiz|close', title: '✅ Fechar pedido' },
     { id: 'wiz|ajustar', title: '✏️ Ajustar pedido' },
-    { id: 'wiz|human', title: '💬 Falar com equipe' },
+    { id: 'wiz|human', title: 'Falar com atendente' },
   ])
 }
 
@@ -4793,7 +4800,19 @@ function offersOrderButtons(chatId: string, pergunta?: string): Promise<{ ok: bo
 function tirarPerguntaRepetida(intro: string, pergunta: string): string {
   const norm = (t: string) => chaveTitulo(t).replace(/[^a-z0-9 ]/g, '').trim()
   const q = ultimaPergunta(intro)
-  if (!q.endsWith('?') || !pergunta.trim()) return intro
+  if (!pergunta.trim()) return intro
+  // 13/12 20h35: "Quantos você precisa? Quanto mais, menor o preço." sat over
+  // a list asking "Quantos bottons 44mm você precisa?" — the question was not
+  // the last sentence. The options carry the question, so none stays above.
+  if (!q.endsWith('?')) {
+    const semPerguntas = intro
+      .split('\n')
+      .map((l) => l.replace(/(^|[.!?]\s+)[^.!?\n]*\?\s*/g, '$1').trim())
+      .join('\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim()
+    return semPerguntas
+  }
   // Any closing question goes, not only a near-identical one: on 28/11 15:48
   // "Qual modelo você prefere?" sat above a carousel asking "Qual tipo de
   // panfleto você prefere?", and "você retira no escritório ou prefere outra
@@ -5706,6 +5725,19 @@ function runAiTool(tu: Anthropic.Messages.ToolUseBlock, chatId: string, pushName
         anotarPendencia(chatId, motivo, pushName)
         return 'Anotado pra equipe (vai junto no aviso do pedido). Diga ao cliente numa frase que a equipe confirma isso por aqui mesmo.'
       }
+      // 13/12 20h38: "Obrigado" right after closing sent a third alert in 35
+      // seconds, repeating the order. Inside 30 minutes of a close, with an
+      // alert already out in the last 10, only something new goes.
+      {
+        const fechou = recentlyClosed.get(chatId)
+        let ultimo = 0
+        for (const [k, t] of ultimoAviso) if (k.startsWith(`${chatId}|`) && t > ultimo) ultimo = t
+        const novo = /cadastro|cancel|reclama|urgente|atendente|falar com|troca|erro|errad|mud(a|ou|ar)|alter/i.test(motivo) || !!setor
+        if (fechou && Date.now() - fechou < 30 * 60 * 1000 && Date.now() - ultimo < 10 * 60 * 1000 && !novo) {
+          console.log(`aviso-equipe: ${chatId} acabou de fechar e a equipe já foi avisada — não repeti`)
+          return 'A equipe já recebeu o pedido completo há pouco. Diga numa frase que eles já estão com tudo e respondem por aqui.'
+        }
+      }
       if (/prazo urgente/i.test(motivo) && horarioDeAtendimento()) ofertarAtendente.add(chatId)
       void avisarEquipe(chatId, pushName, [setor && `[${setor}]`, motivo].filter(Boolean).join(' ') || undefined, setor)
       return `Equipe avisada${setor ? ` (setor: ${setor})` : ''}. Diga ao cliente numa frase que já avisou e que respondem por aqui mesmo.`
@@ -6085,6 +6117,24 @@ const PALAVRAS_SO_ITEM_NOVO = new Set(
   'quero queria gostaria vou fazer um uma sim ok beleza por favor pfv tambem e o a eu preciso de mais no na pedido item novo incluir adicionar outro produto agora isso so entao vamos la bora'.split(' '),
 )
 
+// 13/12 20h31: an "Olá" 20 minutes after the last test was taken as the same
+// conversation and got no buttons. A greeting after 10 quiet minutes, or after
+// an order was closed, opens a new conversation.
+function conversaParada(chatId: string, seq: number): boolean {
+  let ultima: LogEntry | undefined
+  for (let i = log.length - 1; i >= 0; i--) {
+    const e = log[i]
+    if (e.chatId === chatId && (e.seq ?? 0) < seq) {
+      ultima = e
+      break
+    }
+  }
+  if (!ultima) return true
+  if (Date.now() - ultima.timestamp > 10 * 60 * 1000) return true
+  const fechou = recentlyClosed.get(chatId)
+  return fechou !== undefined && fechou >= ultima.timestamp - 5 * 60 * 1000
+}
+
 function ultimaSaidaAntes(chatId: string, seq: number): LogEntry | undefined {
   return log.filter((e) => e.chatId === chatId && e.direction === 'out' && (e.seq ?? 0) < seq).pop()
 }
@@ -6241,6 +6291,24 @@ async function handleWithAIInterno(
       }
     }
   }
+  // 13/12 20h36: "250 a 499un" tapped in the quantity list was priced as 250.
+  // A range gets "quantas exatamente?" first, with no model call.
+  {
+    const faixa = userText.trim().match(/^(\d[\d.]*)\s*(?:a|-|até)\s*(\d[\d.]*)(?!\s*(?:dias?|cm|m\b|mm|x))|^(\d[\d.]*)\s*(?:un\w*\s*)?ou mais\b/i)
+    const antes = ultimaSaidaAntes(chatId, seq)
+    if (faixa && antes && /quant/i.test(antes.text) && !temMidiaPendente(chatId)) {
+      const de = faixa[1] ?? faixa[3]
+      const ate = faixa[2]
+      const texto = ate
+        ? `Quantas unidades exatamente? Pode ser qualquer número de ${de} a ${ate}.`
+        : `Quantas unidades exatamente? A partir de ${de}.`
+      const sent = await sendText(chatId, texto)
+      if (sent.ok) {
+        console.log(`ai: faixa de quantidade — pergunta o número exato sem chamar a IA (chatId=${chatId})`)
+        return
+      }
+    }
+  }
   if (comecaItemNovo(chatId, userText, seq)) {
     guardarItemDoPedido(chatId, seq)
     novoItemEm.set(chatId, Date.now())
@@ -6269,7 +6337,7 @@ async function handleWithAIInterno(
   // customer came from an ad (Sophia opens with the ad's product) or sent a file.
   const apresentar = apresentarSophia.delete(chatId)
   const nomeCliente = primeiroNome(clientes[chatId]?.nome || pushName)
-  if (ehSaudacao(userText) && buildHistory(chatId, seq).length === 0 && !anuncioContext(chatId) && !temMidiaPendente(chatId)) {
+  if (ehSaudacao(userText) && (buildHistory(chatId, seq).length === 0 || conversaParada(chatId, seq)) && !anuncioContext(chatId) && !temMidiaPendente(chatId)) {
     const nome = nomeCliente
     const t = normalize(userText)
     const abre = /bom dia/.test(t) ? 'Bom dia' : /boa tarde/.test(t) ? 'Boa tarde' : /boa noite/.test(t) ? 'Boa noite' : 'Olá'
