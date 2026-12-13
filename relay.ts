@@ -4811,6 +4811,29 @@ function produtoDoCard(titulo: string): string | undefined {
   return titulos.find((t) => t === chave) ?? titulos.find((t) => t.includes(chave))
 }
 
+// 13/12: Express, Holográfico and Verniz Localizado went with the shop logo.
+// Their photos are named after old product names ("pequena-tiragem",
+// "papeis-especiais"), so the name check above refused them. A photo is
+// refused only when its file name is clearly ANOTHER product of the catalog
+// (all of that product's own words in it, none of this one's): Cartão
+// Fidelidade on Verniz Localizado, Lacre de Segurança on Wind Banner.
+const PALAVRAS_DE_ESPEC = new Set(['colorido', 'frente', 'verso', 'brilho', 'fosca', 'fosco', 'laminacao', 'couche', 'revestimento', 'total', 'verniz', 'impressao', 'cores', 'cantos'])
+function palavrasProprias(titulo: string): string[] {
+  return slugTitulo(titulo).split('-').filter((w) => w.length >= 4 && !/\d/.test(w) && !PALAVRAS_GENERICAS.has(w) && w !== 'cartao' && w !== 'visita')
+}
+function fotoDeOutroProduto(url: string, titulo: string): string | undefined {
+  const arquivo = (url.split('/').pop() ?? '').toLowerCase()
+  const minhas = palavrasProprias(titulo)
+  if (minhas.some((w) => arquivo.includes(w))) return undefined
+  const proprio = chaveTitulo(titulo)
+  for (const e of CATALOG_ENTRIES) {
+    if (!e.api || chaveTitulo(e.api.titulo) === proprio) continue
+    const delas = palavrasProprias(e.api.titulo).filter((w) => !PALAVRAS_DE_ESPEC.has(w))
+    if (delas.length && delas.every((w) => arquivo.includes(w))) return e.api.titulo
+  }
+  return undefined
+}
+
 async function imagemDoProduto(titulo: string): Promise<string | undefined> {
   const chave = chaveTitulo(titulo)
   if (!chave) return undefined
@@ -4823,7 +4846,9 @@ async function imagemDoProduto(titulo: string): Promise<string | undefined> {
   for (const e of lista) {
     const achada = imagemNosCampos(e.api!)
     if (achada && fotoCombina(achada, titulo)) { img = achada; break }
-    if (achada) console.log(`carrossel: foto recusada para "${titulo}" (nome não bate): ${achada.split('/').pop()}`)
+    const outro = achada ? fotoDeOutroProduto(achada, titulo) : undefined
+    if (achada && !outro) { img = achada; console.log(`carrossel: foto aceita para "${titulo}" (nome antigo do produto): ${achada.split('/').pop()}`); break }
+    if (achada) console.log(`carrossel: foto recusada para "${titulo}" (é de "${outro}"): ${achada.split('/').pop()}`)
   }
   if (!img) for (const e of lista.slice(0, 2)) if ((img = await imagemDaPagina(e.api!))) break
   if (img) img = img.replace(/\/cdn-cgi\/image\/width=\d+\//, '/cdn-cgi/image/width=600/')
