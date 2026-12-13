@@ -239,7 +239,11 @@ console.log(`ai: modelo ${AI_MODEL}`)
 // (28/11: no carousel, text instead of buttons). Asked for on 28/11: Sonnet
 // opens, Haiku carries on. AI_MODEL_INICIO / AI_TURNOS_INICIO in Railway
 // change it; AI_MODEL_INICIO=nenhum turns it off.
-const AI_MODEL_INICIO = env('AI_MODEL_INICIO') === 'nenhum' ? '' : env('AI_MODEL_INICIO') || (AI_MODEL.includes('haiku') ? 'claude-sonnet-5-5' : '')
+// 13/12: opt-in only. It used to switch itself on whenever AI_MODEL was a
+// Haiku, so a missing AI_MODEL_INICIO brought Sonnet back silently — on 09/12
+// the two Sonnet opening calls were 92% of that conversation's cost, and the
+// model switch also paid a second cold cache write of the ~21k-token prefix.
+const AI_MODEL_INICIO = ['', 'nenhum'].includes(env('AI_MODEL_INICIO')) ? '' : env('AI_MODEL_INICIO')
 const AI_TURNOS_INICIO = Math.max(0, Number(env('AI_TURNOS_INICIO') || 2))
 const SESSAO_NOVA_MS = 2 * 60 * 60 * 1000
 if (AI_MODEL_INICIO && AI_MODEL_INICIO !== AI_MODEL) console.log(`ai: abertura com ${AI_MODEL_INICIO} (${AI_TURNOS_INICIO} turnos), depois ${AI_MODEL}`)
@@ -1187,6 +1191,40 @@ function calcularMetroQuadrado(produto: string, larguraCm: number, alturaCm: num
   return `Produto: ${alvo.p.titulo}${alvo.p.formato ? ` (${alvo.p.formato})` : ''}\n${q.texto}${aviso}${semOpcao}`
 }
 
+// Quantity discounts of a per-unit product (Apostila, Etiqueta Escolar) sit in
+// the same shop-wide `regras` table as the m² ones, keyed by product id. Until
+// 13/12 the live path ignored them: Apostila was R$ 0,30/un at any quantity,
+// while the site (and the old snapshot) give R$ 0,15/un from 500un — Sophia
+// quoted 500 apostilas at double. The steps become per-unit bands here, so
+// search, comparar_precos and the anomaly check all see the real price.
+// desconto_tipo as in m2Descontado: 1 = reais off each unit, else percent.
+function faixasComDesconto(p: ApiProduct, base: number): PriceTier[] {
+  const regras = (p.preco as unknown as Record<string, unknown>)?.regras
+  const linhas = Array.isArray(regras) ? (regras as Array<Record<string, unknown>>) : []
+  const doProduto = (id: number | undefined) =>
+    id == null
+      ? []
+      : linhas
+          .filter((r) => Number(r?.produto) === Number(id))
+          .map((r) => ({ apartir: toNumber(r.apartir), tipo: toNumber(r.desconto_tipo), valor: toNumber(r.desconto_valor) }))
+          .filter((d) => Number.isFinite(d.apartir) && d.apartir > 1 && Number.isFinite(d.valor) && d.valor > 0)
+  let descontos = doProduto(p.id)
+  if (!descontos.length) descontos = doProduto(p.pai)
+  descontos.sort((a, b) => a.apartir - b.apartir)
+  const out: PriceTier[] = []
+  let inicio = 1
+  let preco = base
+  for (const d of descontos) {
+    const novo = d.tipo === 1 ? base - d.valor : base * (1 - d.valor / 100)
+    if (!(novo > 0) || d.apartir <= inicio) continue
+    out.push({ min: inicio, max: Math.ceil(d.apartir) - 1, price: preco, perUnit: true })
+    inicio = Math.ceil(d.apartir)
+    preco = Math.round(novo * 10000) / 10000
+  }
+  out.push({ min: inicio, max: Number.MAX_SAFE_INTEGER, price: preco, perUnit: true })
+  return out
+}
+
 // The quantity tiers, cleaned and ordered, whatever container they arrived in.
 // m²-priced products have no quantity tiers — their price is m2Config().
 function priceTiers(p: ApiProduct): PriceTier[] {
@@ -1200,7 +1238,7 @@ function priceTiers(p: ApiProduct): PriceTier[] {
     // A single unit price sitting next to the discount table (Apostila,
     // Etiqueta Escolar): preco_atual with no qtde means "per unit".
     if (isRuleObject && t.qtde == null && Number.isFinite(toNumber(t.preco_atual)) && toNumber(t.preco_atual) > 0) {
-      out.push({ min: 1, max: Number.MAX_SAFE_INTEGER, price: toNumber(t.preco_atual), perUnit: true })
+      out.push(...faixasComDesconto(p, toNumber(t.preco_atual)))
       continue
     }
 
@@ -3984,22 +4022,47 @@ function proximaAbertura(agora = new Date()): string {
 
 // Linha do dia pra Sophia, de 45 dias antes das férias até o fim delas. Muda
 // só de um dia pro outro, então não atrapalha o cache da conversa.
-function avisoRecesso(agora = new Date()): string | undefined {
+// As datas do recesso em dd/mm, quando faltam até `diasAntes` dias pra ele
+// começar (ou ele já começou e não acabou). Usado pela linha da Sophia e pelo
+// aviso que o relay põe acima dos botões de fechar.
+function datasRecesso(
+  diasAntes: number,
+  agora = new Date(),
+): { inicio: string; fim: string; ultimoDiaUtil: string; volta: string; emCurso: boolean } | undefined {
   if (!RECESSO_INICIO || !RECESSO_FIM) return undefined
   const { dia } = partesBrasilia(agora)
   const inicio = new Date(`${RECESSO_INICIO}T12:00:00-03:00`)
   const fim = new Date(`${RECESSO_FIM}T12:00:00-03:00`)
-  if (dia > RECESSO_FIM || inicio.getTime() - agora.getTime() > 45 * 24 * 60 * 60 * 1000) return undefined
+  if (dia > RECESSO_FIM || inicio.getTime() - agora.getTime() > diasAntes * 24 * 60 * 60 * 1000) return undefined
   const ddmm = (d: Date) => partesBrasilia(d).dia.split('-').reverse().slice(0, 2).join('/')
   let ultimoDiaUtil = new Date(inicio.getTime() - 24 * 60 * 60 * 1000)
   while (!diaUtil(ultimoDiaUtil)) ultimoDiaUtil = new Date(ultimoDiaUtil.getTime() - 24 * 60 * 60 * 1000)
   let volta = new Date(fim.getTime() + 24 * 60 * 60 * 1000)
   while (!diaUtil(volta)) volta = new Date(volta.getTime() + 24 * 60 * 60 * 1000)
+  return { inicio: ddmm(inicio), fim: ddmm(fim), ultimoDiaUtil: ddmm(ultimoDiaUtil), volta: ddmm(volta), emCurso: emRecesso(dia) }
+}
+
+function avisoRecesso(agora = new Date()): string | undefined {
+  const r = datasRecesso(45, agora)
+  if (!r) return undefined
   return (
-    `Férias coletivas: a Quick para de ${ddmm(inicio)} a ${ddmm(fim)} e volta em ${ddmm(volta)}. ` +
+    `Férias coletivas: a Quick para de ${r.inicio} a ${r.fim} e volta em ${r.volta}. ` +
     `Nesse período não há produção, retirada nem resposta da equipe — você continua atendendo, cotando e fechando. ` +
-    `O prazo de produção só conta dias úteis fora das férias: o último dia de produção é ${ddmm(ultimoDiaUtil)}; ` +
-    `o que não ficar pronto até lá sai depois da volta. Diga isso ao passar o prazo.`
+    `O prazo de produção só conta dias úteis fora das férias: o último dia de produção é ${r.ultimoDiaUtil}; ` +
+    `o que não ficar pronto até lá sai depois da volta. O que ficar pronto até ${r.ultimoDiaUtil} pode ser retirado ou enviado até esse dia. Diga isso ao passar o prazo.`
+  )
+}
+
+// 13/12: no teste só com o Haiku a Sophia passou "fica pronto em 2 a 5 dias
+// úteis" a 5 dias das férias sem falar delas. Não depende mais dela: a partir
+// de 21 dias antes, o relay põe esta linha acima dos botões de fechar.
+function linhaRecessoCliente(agora = new Date()): string | undefined {
+  const r = datasRecesso(21, agora)
+  if (!r) return undefined
+  if (r.emCurso) return `🗓️ Estamos em férias coletivas: a produção volta em ${r.volta}, e o prazo conta a partir daí.`
+  return (
+    `🗓️ Atenção: teremos férias coletivas de ${r.inicio} a ${r.fim}. O prazo conta a partir do pagamento e da aprovação da arte. ` +
+    `O último dia de produção é ${r.ultimoDiaUtil}; o que não ficar pronto até lá sai a partir de ${r.volta}.`
   )
 }
 
@@ -4007,13 +4070,48 @@ const PENDENCIA_PEDIDO = /\barte\b|cria[cç][aã]o|frete|correios|motoboy|uber|e
 const AVISO_IMEDIATO = /urgente|hoje|amanh[aã]|pessoa|atendente|falar com|status|boleto|parcel|reclama/i
 const PENDENCIAS_ESPERA_MS = 15 * 60 * 1000
 const pendencias = new Map<string, { itens: string[]; pushName?: string; timer: ReturnType<typeof setTimeout> }>()
+const ARTE_GENERICA = 'criação de arte (cliente não tem a arte)'
+const ARTE_RE = /\barte\b/i
+
+// 13/12: o cliente tocou "Ainda não tenho" e a Sophia respondeu "já avisei" sem
+// chamar a equipe — o aviso do pedido fechado saiu sem a arte. Quando a última
+// pergunta foi sobre a arte e ele diz que não tem, o relay anota sozinho.
+// "vocês fazem" e "precisa criar" soltos pegavam "vocês fazem entrega em
+// Contagem?" e "não precisa criar, já tenho" como cliente sem arte.
+const SEM_ARTE = /^\s*(ainda )?n[aã]o( tenho)?( ainda| n[aã]o)?\s*[.!]?\s*$|n[aã]o tenho (a |nenhuma )?arte|(?<!n[aã]o )precis(o|a)(mos)? (criar|fazer)|voc[eê]s (criam|fazem|podem fazer|podem criar) (a |uma )?arte|(criar|fazer) (a|uma) arte/i
+function registrarSemArte(chatId: string, texto: string, seq: number, pushName?: string): void {
+  if (!SEM_ARTE.test(texto)) return
+  const ultimaSaida = log.filter((e) => e.chatId === chatId && e.direction === 'out' && (e.seq ?? 0) < seq).pop()
+  if (!ultimaSaida || !ARTE_RE.test(ultimaSaida.text) || !ultimaSaida.text.includes('?')) return
+  anotarPendencia(chatId, ARTE_GENERICA, pushName)
+}
+
+// Linhas que o próprio relay põe acima dos botões de fechar (13/12): a arte que
+// a equipe ainda vai orçar e as férias coletivas. Antes elas dependiam da
+// Sophia lembrar, e no teste o fechamento saiu só com "total R$ 289,70".
+function avisosAntesDeFechar(chatId: string): string[] {
+  const linhas: string[] = []
+  if ((pendencias.get(chatId)?.itens ?? []).some((i) => ARTE_RE.test(i))) {
+    linhas.push('🎨 A criação da arte é à parte: a equipe te passa o valor e o prazo dela por aqui.')
+  }
+  const recesso = linhaRecessoCliente()
+  const seisHoras = Date.now() - 6 * 60 * 60 * 1000
+  const jaFalouDeFerias = log.some((e) => e.chatId === chatId && e.direction === 'out' && e.timestamp > seisHoras && /f[ée]rias/i.test(e.text))
+  if (recesso && !jaFalouDeFerias) linhas.push(recesso)
+  return linhas
+}
 
 function anotarPendencia(chatId: string, motivo: string, pushName?: string): void {
   const atual = pendencias.get(chatId)
   if (atual) clearTimeout(atual.timer)
   const itens = atual?.itens ?? []
   const curto = motivo.replace(/\s+/g, ' ').trim().slice(0, 70)
-  if (curto && !itens.includes(curto)) itens.push(curto)
+  // A anotação genérica do relay ("criação de arte") dá lugar à da Sophia,
+  // que diz o produto e a quantidade — uma linha só sobre a arte no aviso.
+  const generica = itens.indexOf(ARTE_GENERICA)
+  if (generica >= 0 && curto !== ARTE_GENERICA && ARTE_RE.test(curto)) itens.splice(generica, 1)
+  const jaTemArte = curto === ARTE_GENERICA && itens.some((i) => ARTE_RE.test(i))
+  if (curto && !jaTemArte && !itens.includes(curto)) itens.push(curto)
   const timer = setTimeout(() => {
     const p = tirarPendencias(chatId)
     if (p.length) void avisarEquipe(chatId, pushName, `📋 Orçamento em aberto: ${p.join('; ')}`, 'pendencias')
@@ -4436,7 +4534,9 @@ let closePromptIdx = 0
 // done. Since that question already covers "another product", the buttons are
 // just close or talk to the team.
 function offersOrderButtons(chatId: string, pergunta?: string): Promise<{ ok: boolean; status: number; data: unknown }> {
-  const body = pergunta?.trim() || CLOSE_PROMPTS[closePromptIdx++ % CLOSE_PROMPTS.length]
+  const pergFinal = pergunta?.trim() || CLOSE_PROMPTS[closePromptIdx++ % CLOSE_PROMPTS.length]
+  const avisos = avisosAntesDeFechar(chatId)
+  const body = avisos.length ? `${avisos.join('\n')}\n\n${pergFinal}` : pergFinal
   return sendButtons(chatId, body, [
     { id: 'wiz|close', title: '✅ Fechar pedido' },
     { id: 'wiz|ajustar', title: '✏️ Ajustar pedido' },
@@ -4488,6 +4588,22 @@ function perguntaPadrao(texto: string): { intro: string; pergunta: string; opcoe
   }
   if (/tem (a |sua )?arte|arte (j[aá] )?(est[aá] )?pront|arte pronta/i.test(q)) {
     return { intro, pergunta: q, opcoes: [op('Sim, já tenho', 'Sim, a arte já está pronta'), op('Ainda não tenho', 'Ainda não tenho a arte')] }
+  }
+  // Asked on 13/12: "pra quando você precisa?" goes with options too — the
+  // product's normal deadline first, then no rush, urgent and another date.
+  // Not when the same question also asks the quantity or the size.
+  if (/pra quando|para quando|qual (o |seria o )?prazo|quando (voc[eê] )?precisa/i.test(q) && !/quant|tamanho|medida|modelo|tipo/i.test(q)) {
+    const dias = texto.match(/\d+\s*(?:a|-|–)\s*\d+\s*dias?\s*[úu]teis|\d+\s*dias?\s*[úu]teis/i)?.[0]
+    return {
+      intro,
+      pergunta: q,
+      opcoes: [
+        op('Prazo normal', `Pode ser no prazo normal${dias ? ` (${dias})` : ''}`, dias ? `Pronto em ${dias}` : 'No prazo de produção do produto'),
+        op('Sem pressa', 'Não tenho pressa', 'Pode ser depois do prazo normal'),
+        op('É urgente', 'É urgente, preciso antes do prazo normal', 'Preciso antes do prazo normal'),
+        op('Outra data', 'Tenho uma data, vou te dizer o dia', 'Vou dizer o dia'),
+      ],
+    }
   }
   if (/receber|entrega|retira/i.test(q) && !/R\$/.test(q)) {
     return {
@@ -4685,6 +4801,39 @@ function fotoCombina(url: string, titulo: string): boolean {
   return palavras.length === 0 || palavras.some((w) => arquivo.includes(w))
 }
 
+// The catalog product a carousel card stands for (its normalised title), found
+// the same way imagemDoProduto looks for the photo. undefined = no product by
+// that name (an option or a made-up title, not a model).
+function produtoDoCard(titulo: string): string | undefined {
+  const chave = chaveTitulo(titulo)
+  if (!chave) return undefined
+  const titulos = CATALOG_ENTRIES.filter((e) => e.api).map((e) => chaveTitulo(e.api!.titulo))
+  return titulos.find((t) => t === chave) ?? titulos.find((t) => t.includes(chave))
+}
+
+// 13/12: Express, Holográfico and Verniz Localizado went with the shop logo.
+// Their photos are named after old product names ("pequena-tiragem",
+// "papeis-especiais"), so the name check above refused them. A photo is
+// refused only when its file name is clearly ANOTHER product of the catalog
+// (all of that product's own words in it, none of this one's): Cartão
+// Fidelidade on Verniz Localizado, Lacre de Segurança on Wind Banner.
+const PALAVRAS_DE_ESPEC = new Set(['colorido', 'frente', 'verso', 'brilho', 'fosca', 'fosco', 'laminacao', 'couche', 'revestimento', 'total', 'verniz', 'impressao', 'cores', 'cantos'])
+function palavrasProprias(titulo: string): string[] {
+  return slugTitulo(titulo).split('-').filter((w) => w.length >= 4 && !/\d/.test(w) && !PALAVRAS_GENERICAS.has(w) && w !== 'cartao' && w !== 'visita')
+}
+function fotoDeOutroProduto(url: string, titulo: string): string | undefined {
+  const arquivo = (url.split('/').pop() ?? '').toLowerCase()
+  const minhas = palavrasProprias(titulo)
+  if (minhas.some((w) => arquivo.includes(w))) return undefined
+  const proprio = chaveTitulo(titulo)
+  for (const e of CATALOG_ENTRIES) {
+    if (!e.api || chaveTitulo(e.api.titulo) === proprio) continue
+    const delas = palavrasProprias(e.api.titulo).filter((w) => !PALAVRAS_DE_ESPEC.has(w))
+    if (delas.length && delas.every((w) => arquivo.includes(w))) return e.api.titulo
+  }
+  return undefined
+}
+
 async function imagemDoProduto(titulo: string): Promise<string | undefined> {
   const chave = chaveTitulo(titulo)
   if (!chave) return undefined
@@ -4697,7 +4846,9 @@ async function imagemDoProduto(titulo: string): Promise<string | undefined> {
   for (const e of lista) {
     const achada = imagemNosCampos(e.api!)
     if (achada && fotoCombina(achada, titulo)) { img = achada; break }
-    if (achada) console.log(`carrossel: foto recusada para "${titulo}" (nome não bate): ${achada.split('/').pop()}`)
+    const outro = achada ? fotoDeOutroProduto(achada, titulo) : undefined
+    if (achada && !outro) { img = achada; console.log(`carrossel: foto aceita para "${titulo}" (nome antigo do produto): ${achada.split('/').pop()}`); break }
+    if (achada) console.log(`carrossel: foto recusada para "${titulo}" (é de "${outro}"): ${achada.split('/').pop()}`)
   }
   if (!img) for (const e of lista.slice(0, 2)) if ((img = await imagemDaPagina(e.api!))) break
   if (img) img = img.replace(/\/cdn-cgi\/image\/width=\d+\//, '/cdn-cgi/image/width=600/')
@@ -4826,7 +4977,9 @@ async function sendAiOptions(
   // Except when the description is the size or the sheet count (28/11:
   // envelope types went out without their sizes, blocks without "50 folhas").
   const descricaoUtil = (d?: string) => !!d && !/R\$|\+\s*\d/.test(d) && /\d+\s*x\s*\d+|\d+\s*(cm|mm|g|folhas?|fls|p[aá]ginas?|vias?)\b/i.test(d)
-  if (!ehEntrega) for (const o of opcoes) if (!descricaoUtil(o.descricao)) o.descricao = undefined
+  // The deadline list (13/12) keeps them too: "Pronto em 2 a 3 dias úteis".
+  const ehPrazo = opcoes.some((o) => /^prazo normal$/i.test(o.titulo))
+  if (!ehEntrega && !ehPrazo) for (const o of opcoes) if (!descricaoUtil(o.descricao)) o.descricao = undefined
 
   // Asking a question with no options at all would end the turn in silence,
   // since the model is told to write nothing else after calling this tool.
@@ -4847,7 +5000,18 @@ async function sendAiOptions(
 
   // Models with a photo each → carousel. All or nothing: WhatsApp wants an image
   // on every card, so one model without a photo sends the usual buttons/list.
-  if (opcoes.length >= 2 && opcoes.length <= 10 && opcoes.every((o) => o.produto)) {
+  // 13/12: "Logo colorido" / "Logo P&B" went as a carousel, but they are the
+  // colour option of ONE product (Papel Seda Personalizado, one photo): the
+  // first card got the product photo (black logos) and the second, matching
+  // no product, the shop logo in colour — it read as swapped photos. A card
+  // that is not its own product in the catalog means this is an option, not
+  // a choice of models: buttons/list instead.
+  const chavesCards = opcoes.map((o) => (o.produto ? produtoDoCard(o.produto) : undefined))
+  const modelosDistintos = chavesCards.every(Boolean) && new Set(chavesCards).size === opcoes.length
+  if (opcoes.every((o) => o.produto) && !modelosDistintos) {
+    console.log(`carrossel: opções do mesmo produto ou sem cadastro (${opcoes.map((o) => o.produto).join(' | ').slice(0, 200)}) — indo de botões/lista`)
+  }
+  if (opcoes.length >= 2 && opcoes.length <= 10 && modelosDistintos) {
     // A mesma foto em dois cards (Caneca Mágica = Caneca Alça Colorida) é
     // erro de cadastro: só o primeiro fica com ela, o outro vai com o logo.
     const vistas = new Set<string>()
@@ -5660,6 +5824,7 @@ async function handleWithAI(
   seq: number,
   pushName?: string,
 ): Promise<void> {
+  registrarSemArte(chatId, userText, seq, pushName)
   // Asked on 28/11: a new item is a new product, so Sonnet opens it again
   // (with the carousel) just like at the start of the conversation.
   if (/mais um item|incluir mais|outro (item|produto)|adicionar (mais|outro)|mais (um|algum) produto/i.test(userText)) {
@@ -5859,13 +6024,22 @@ async function handleWithAI(
         const colchetes = opcoesEntreColchetes(replyText)
         if (colchetes) {
           console.log(`ai: opções entre colchetes viraram lista sem nova chamada (chatId=${chatId})`)
-          if (colchetes.intro) {
-            const sent = await sendText(chatId, colchetes.intro, citar())
+          // 13/12: "Precisa de mais alguma coisa?" no texto e "Qual você
+          // prefere?" nos botões logo abaixo — duas perguntas pra mesma
+          // escolha. Texto curto que já termina perguntando vira o corpo dos
+          // botões, numa mensagem só.
+          let { intro, pergunta } = colchetes
+          if (!pergunta && intro.endsWith('?') && intro.length <= 900) {
+            pergunta = intro
+            intro = ''
+          }
+          if (intro) {
+            const sent = await sendText(chatId, intro, citar())
             if (!sent.ok) console.error('ai: send failed:', sent.data)
           }
           await sendAiOptions(
             chatId,
-            { pergunta: colchetes.pergunta ?? 'Qual você prefere?', opcoes: colchetes.opcoes.map((t) => ({ titulo: t, valor: t })) },
+            { pergunta: pergunta ?? 'Qual você prefere?', opcoes: colchetes.opcoes.map((t) => ({ titulo: t, valor: t })) },
             citar(),
           )
           return
