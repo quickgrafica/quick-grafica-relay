@@ -4286,11 +4286,12 @@ const ARTE_RE = /\barte\b/i
 // "vocês fazem" e "precisa criar" soltos pegavam "vocês fazem entrega em
 // Contagem?" e "não precisa criar, já tenho" como cliente sem arte.
 const SEM_ARTE = /^\s*(ainda )?n[aã]o( tenho)?( ainda| n[aã]o)?\s*[.!]?\s*$|n[aã]o tenho (a |nenhuma )?arte|(?<!n[aã]o )precis(o|a)(mos)? (criar|fazer)|voc[eê]s (criam|fazem|podem fazer|podem criar) (a |uma )?arte|(criar|fazer) (a|uma) arte/i
-function registrarSemArte(chatId: string, texto: string, seq: number, pushName?: string): void {
-  if (!SEM_ARTE.test(texto)) return
+function registrarSemArte(chatId: string, texto: string, seq: number, pushName?: string): boolean {
+  if (!SEM_ARTE.test(texto)) return false
   const ultimaSaida = log.filter((e) => e.chatId === chatId && e.direction === 'out' && (e.seq ?? 0) < seq).pop()
-  if (!ultimaSaida || !ARTE_RE.test(ultimaSaida.text) || !ultimaSaida.text.includes('?')) return
+  if (!ultimaSaida || !ARTE_RE.test(ultimaSaida.text) || !ultimaSaida.text.includes('?')) return false
   anotarPendencia(chatId, ARTE_GENERICA, pushName)
+  return true
 }
 
 // Linhas que o próprio relay põe acima dos botões de fechar (13/12): a arte que
@@ -4671,6 +4672,168 @@ async function receberFicha(chatId: string, responseJson: string | undefined, re
     ficha.observacoes ? `obs: ${ficha.observacoes}` : '',
   ].filter(Boolean)
   void avisarEquipe(chatId, pushName, partes.join(' · '), 'cadastro')
+}
+
+// --- Ficha da arte (14/12) ---
+// Asked by the owner: when the customer has no art, a form with what the
+// designer needs (details, business, colours, and whether there is a
+// reference, photos or a logo). The images themselves are asked for in the
+// chat right after, since a picture inside a form is much harder to receive.
+// Off until the owner says yes to publishing the form on Meta.
+const FICHA_ARTE_ATIVA = false
+const FICHA_ARTE_NOME = 'quick_ficha_arte_v1'
+const simNao = (sim: string, nao: string) => [
+  { id: 'sim', title: sim },
+  { id: 'nao', title: nao },
+]
+const FICHA_ARTE_JSON = {
+  version: '6.0',
+  screens: [
+    {
+      id: 'ARTE',
+      title: 'Ficha da sua arte',
+      terminal: true,
+      success: true,
+      layout: {
+        type: 'SingleColumnLayout',
+        children: [
+          { type: 'TextBody', text: 'Conta pra gente como você quer a sua arte. As imagens você manda logo depois, aqui na conversa.' },
+          { type: 'TextSubheading', text: 'Descreva aqui detalhes sobre a criação da sua arte' },
+          { type: 'TextArea', name: 'descricao', label: 'Detalhes da arte', required: true },
+          { type: 'TextSubheading', text: 'Qual o ramo da empresa ou atividade pessoal?' },
+          { type: 'TextInput', name: 'ramo', label: 'Ramo ou atividade', 'input-type': 'text', required: true },
+          { type: 'TextSubheading', text: 'Quais são as suas cores de preferência?' },
+          { type: 'TextInput', name: 'cores', label: 'Cores', 'input-type': 'text', required: false },
+          { type: 'TextSubheading', text: 'Existe alguma referência ou imagem que possa ajudar?' },
+          { type: 'RadioButtonsGroup', name: 'referencia', label: 'Referência', required: true, 'data-source': simNao('Sim, vou enviar', 'Não tenho') },
+          { type: 'TextSubheading', text: 'Sua arte tem fotos ou imagens que você possa nos enviar?' },
+          { type: 'RadioButtonsGroup', name: 'fotos', label: 'Fotos ou imagens', required: true, 'data-source': simNao('Sim, vou enviar', 'Não tem') },
+          { type: 'TextSubheading', text: 'Sua arte tem logotipo?' },
+          { type: 'RadioButtonsGroup', name: 'logotipo', label: 'Logotipo', required: true, 'data-source': simNao('Sim, vou enviar', 'Não tenho') },
+          {
+            type: 'Footer',
+            label: 'Enviar ficha',
+            'on-click-action': {
+              name: 'complete',
+              payload: {
+                descricao: '${form.descricao}',
+                ramo: '${form.ramo}',
+                cores: '${form.cores}',
+                referencia: '${form.referencia}',
+                fotos: '${form.fotos}',
+                logotipo: '${form.logotipo}',
+              },
+            },
+          },
+        ],
+      },
+    },
+  ],
+}
+let fichaArteFlow: { id: string; status: string; at: number } | undefined
+const fichaArteEnviada = new Map<string, number>()
+
+async function garantirFichaArte(waba: string): Promise<{ id: string; status: string } | undefined> {
+  if (fichaArteFlow && (fichaArteFlow.status === 'PUBLISHED' || Date.now() - fichaArteFlow.at < 10 * 60 * 1000)) return fichaArteFlow
+  const lista = await graphWaba(waba, '/flows?fields=id,name,status')
+  if (!lista.ok) {
+    console.error('ficha-arte: não consegui consultar os fluxos da conta:', JSON.stringify(lista.data).slice(0, 400))
+    return undefined
+  }
+  const achado = ((lista.data as { data?: Array<{ id: string; name: string; status: string }> }).data ?? []).find((f) => f.name === FICHA_ARTE_NOME)
+  if (achado) {
+    if (achado.status === 'DRAFT') {
+      const pub = await graphWaba(achado.id, '/publish', { method: 'POST', body: {} })
+      if (pub.ok) achado.status = 'PUBLISHED'
+      else console.error('ficha-arte: Meta recusou publicar a ficha:', JSON.stringify(pub.data).slice(0, 400))
+    }
+    fichaArteFlow = { id: achado.id, status: achado.status, at: Date.now() }
+    return fichaArteFlow
+  }
+  const criado = await graphWaba(waba, '/flows', {
+    method: 'POST',
+    body: { name: FICHA_ARTE_NOME, categories: ['OTHER'], flow_json: JSON.stringify(FICHA_ARTE_JSON), publish: true },
+  })
+  if (!criado.ok) {
+    console.error('ficha-arte: Meta recusou criar a ficha:', JSON.stringify(criado.data).slice(0, 600))
+    fichaArteFlow = { id: '', status: 'ERRO', at: Date.now() }
+    return undefined
+  }
+  const d = criado.data as { id?: string; validation_errors?: unknown[] }
+  if (d.validation_errors?.length) console.error('ficha-arte: avisos da Meta ao criar:', JSON.stringify(d.validation_errors).slice(0, 600))
+  fichaArteFlow = { id: d.id ?? '', status: d.validation_errors?.length ? 'DRAFT' : 'PUBLISHED', at: Date.now() }
+  console.log(`ficha-arte: fluxo "${FICHA_ARTE_NOME}" criado na conta ${waba} — ${fichaArteFlow.status}`)
+  return fichaArteFlow
+}
+
+// Sent once per conversation, right after the customer says there is no art.
+async function enviarFichaArte(chatId: string): Promise<boolean> {
+  if (!FICHA_ARTE_ATIVA) return false
+  if (Date.now() - (fichaArteEnviada.get(chatId) ?? 0) < NOVA_CONVERSA_GAP_MS) return false
+  const waba = wabaPorNumero.get(splitChat(chatId).phoneId) || WABA_ID
+  const flow = waba ? await garantirFichaArte(waba) : undefined
+  if (!flow?.id || flow.status !== 'PUBLISHED') {
+    console.error(`ficha-arte: não enviada (fluxo ${flow?.status ?? 'indisponível'}) chatId=${chatId}`)
+    return false
+  }
+  const texto = 'Sem problema, a nossa equipe cria a arte pra você! 🎨 Preencha esta ficha rapidinho pra gente saber como você quer:'
+  const r = await waApi('/messages', {
+    messaging_product: 'whatsapp',
+    to: chatId,
+    type: 'interactive',
+    interactive: {
+      type: 'flow',
+      body: { text: texto },
+      action: {
+        name: 'flow',
+        parameters: {
+          flow_message_version: '3',
+          flow_id: flow.id,
+          flow_token: `arte|${Date.now()}`,
+          flow_cta: 'Preencher ficha',
+          flow_action: 'navigate',
+          flow_action_payload: { screen: 'ARTE' },
+        },
+      },
+    },
+  })
+  if (!r.ok) {
+    console.error('ficha-arte: Meta recusou enviar a ficha:', JSON.stringify(r.data).slice(0, 400))
+    return false
+  }
+  fichaArteEnviada.set(chatId, Date.now())
+  logMessage({ direction: 'out', chatId, text: `${texto}\n[Preencher ficha da arte]`, timestamp: Date.now() })
+  console.log(`ficha-arte: enviada (chatId=${chatId})`)
+  return true
+}
+
+async function receberFichaArte(chatId: string, responseJson: string | undefined, replyTo?: string, pushName?: string): Promise<void> {
+  let d: Record<string, unknown> = {}
+  try {
+    d = JSON.parse(responseJson ?? '{}') as Record<string, unknown>
+  } catch {
+    console.error(`ficha-arte: resposta ilegível (chatId=${chatId})`)
+  }
+  const txt = (k: string): string => (typeof d[k] === 'string' ? (d[k] as string).replace(/\s+/g, ' ').trim().slice(0, 400) : '')
+  const sim = (k: string): boolean => txt(k) === 'sim'
+  const enviar = [sim('referencia') && 'a referência', sim('fotos') && 'as fotos', sim('logotipo') && 'o logotipo'].filter(Boolean) as string[]
+  console.log(`ficha-arte: recebida (chatId=${chatId})`)
+  const lista = enviar.length > 1 ? `${enviar.slice(0, -1).join(', ')} e ${enviar[enviar.length - 1]}` : enviar[0]
+  await sendText(
+    chatId,
+    lista ? `Recebi a ficha da sua arte, obrigada! 🙂 Agora pode me mandar aqui ${lista}.` : 'Recebi a ficha da sua arte, obrigada! 🙂 A equipe já está com tudo.',
+    replyTo,
+  )
+  const partes = [
+    '🎨 BRIEFING DE ARTE',
+    txt('descricao') && `detalhes: ${txt('descricao')}`,
+    txt('ramo') && `ramo: ${txt('ramo')}`,
+    txt('cores') && `cores: ${txt('cores')}`,
+    `referência: ${sim('referencia') ? 'vai enviar' : 'não tem'}`,
+    `fotos: ${sim('fotos') ? 'vai enviar' : 'não tem'}`,
+    `logotipo: ${sim('logotipo') ? 'vai enviar' : 'não tem'}`,
+  ].filter(Boolean)
+  void avisarEquipe(chatId, pushName, partes.join(' · '), 'arte')
 }
 
 // A template parameter cannot carry line breaks, tabs or long runs of spaces.
@@ -6452,7 +6615,7 @@ function primeiroNome(nome?: string): string {
 // carousel (asked by the owner): cartão and panfleto pick a price range here,
 // with no model call. Banner, botton and small families go straight to the
 // carousel, since customers do not know the banner names apart.
-type GrupoTriagem = { titulo: string; descricao?: string; valor: string; modelos: string[] }
+type GrupoTriagem = { titulo: string; descricao?: string; valor: string; modelos: string[]; pergunta?: string }
 const CARROSSEL_ABERTURA: Array<{
   re: RegExp
   pergunta: string
@@ -6467,12 +6630,33 @@ const CARROSSEL_ABERTURA: Array<{
       { titulo: 'Tradicional', produto: 'Panfletos, Flyers e Folhetos - Tradicional', descricao: 'Papel um pouco mais firme' },
       { titulo: 'Premium', produto: 'Panfletos, Flyers e Folhetos - Premium', descricao: 'Encorpado, pra impressionar' },
       { titulo: 'Premium com Verniz', produto: 'Panfleto Premium - Verniz Localizado', descricao: 'Fosco 170g, brilho só em partes da arte' },
+      { titulo: 'Folder 1 Dobra 90g', produto: 'Folder 1 Dobra - Promocional', descricao: 'Papel 90g, dobra ao meio' },
+      { titulo: 'Folder 1 Dobra 115g', produto: 'Folder 1 Dobra - Tradicional', descricao: 'Papel 115g, dobra ao meio' },
+      { titulo: 'Folder 2 Dobras 90g', produto: 'Folder 2 Dobras - Promocional', descricao: 'Papel 90g, duas dobras' },
+      { titulo: 'Folder 2 Dobras 115g', produto: 'Folder 2 Dobras - Tradicional', descricao: 'Papel 115g, duas dobras' },
     ],
+    // Asked on 14/12: the kind first (promocional, mais nobre, com dobra),
+    // then the paper. "Mais nobre" goes step by step (PANFLETO_NOBRE).
     triagem: {
-      pergunta: 'Esse panfleto é pra distribuir em quantidade ou você quer algo mais caprichado?',
+      pergunta: 'Qual panfleto você procura?',
       grupos: [
-        { titulo: 'Mais em conta', descricao: 'Pra distribuir em quantidade', valor: 'Quero um panfleto mais em conta', modelos: ['Promocional', 'Tradicional'] },
-        { titulo: 'Mais caprichado', descricao: 'Papel encorpado, com verniz', valor: 'Quero um panfleto mais caprichado', modelos: ['Premium', 'Premium com Verniz'] },
+        {
+          titulo: 'Promocional',
+          descricao: 'Pra distribuir em quantidade',
+          valor: 'Quero um panfleto promocional',
+          modelos: ['Promocional', 'Tradicional'],
+          pergunta:
+            'Pra distribuir temos dois papéis: o *Promocional* (90g), mais fininho e o mais em conta, e o *Tradicional* (115g), um pouco mais encorpado. Qual você prefere?',
+        },
+        { titulo: 'Mais nobre', descricao: 'Couchê 150g ou fosco 170g', valor: 'Quero um panfleto mais nobre', modelos: [] },
+        {
+          titulo: 'Com dobra',
+          descricao: 'Folder com 1 ou 2 dobras',
+          valor: 'Quero um panfleto com dobra',
+          modelos: ['Folder 1 Dobra 90g', 'Folder 1 Dobra 115g', 'Folder 2 Dobras 90g', 'Folder 2 Dobras 115g'],
+          pergunta:
+            'Com dobra temos o folder pronto, com 1 ou 2 dobras, no papel 90g ou 115g. Se quiser um papel mais nobre com dobra, é só me dizer. Qual você prefere?',
+        },
       ],
     },
   },
@@ -6579,7 +6763,7 @@ function respostaDeTriagem(texto: string): { pergunta: string; opcoes: Array<{ t
   const t = texto.trim()
   for (const fam of CARROSSEL_ABERTURA) {
     const g = fam.triagem?.grupos.find((x) => x.valor === t)
-    if (g) return { pergunta: fam.pergunta, opcoes: fam.opcoes.filter((o) => g.modelos.includes(o.titulo)) }
+    if (g) return { pergunta: g.pergunta ?? fam.pergunta, opcoes: fam.opcoes.filter((o) => g.modelos.includes(o.titulo)) }
   }
   return undefined
 }
@@ -6591,7 +6775,54 @@ function carrosselDeAbertura(texto: string): (typeof CARROSSEL_ABERTURA)[number]
   // Já disse o modelo ("panfleto promocional") → a IA segue direto pro produto.
   const t = normalize(texto)
   if (fam.opcoes.some((o) => o.titulo !== 'Banner' && t.includes(normalize(o.titulo)))) return undefined
+  // A flyer with the finish already said (verniz, nobre, dobra) skips the
+  // first question: PASSO_PANFLETO or the model takes it from there.
+  if (fam.re.source.startsWith('panflet') && /verniz|nobre|caprich|sofistic|premium|dobra|folder|couch|fosco/.test(t)) return undefined
   return fam
+}
+
+// "Mais nobre" (asked on 14/12): the paper first, 150g or 170g fosco, then
+// the finish that goes with it. Each step is a tap, no model call. The last
+// tap ("folha") asks the deadline, like a model tapped in the carousel.
+const PANFLETO_PREMIUM = 'Panfletos, Flyers e Folhetos - Premium'
+const PASSOS_PANFLETO: Record<string, { foto?: string; pergunta: string; opcoes: Array<{ titulo: string; descricao?: string; valor: string }> }> = {
+  'Quero um panfleto mais nobre': {
+    foto: PANFLETO_PREMIUM,
+    pergunta: 'No mais nobre temos dois papéis: o *couchê 150g* e o *couchê fosco 170g*, mais encorpado. Qual você prefere?',
+    opcoes: [
+      { titulo: 'Couchê 150g', descricao: 'Encorpado, com brilho natural', valor: 'Panfleto mais nobre, couchê 150g' },
+      { titulo: 'Couchê fosco 170g', descricao: 'Mais encorpado, fosco', valor: 'Panfleto mais nobre, couchê fosco 170g' },
+    ],
+  },
+  'Panfleto mais nobre, couchê 150g': {
+    pergunta: 'Quer verniz brilho na frente e no verso? Deixa o acabamento ainda mais nobre.',
+    opcoes: [
+      { titulo: 'Com verniz brilho', descricao: 'Frente e verso', valor: 'Panfleto couchê 150g com verniz brilho frente e verso' },
+      { titulo: 'Sem verniz', valor: `${PANFLETO_PREMIUM} — couchê 150g, sem verniz` },
+    ],
+  },
+  'Panfleto mais nobre, couchê fosco 170g': {
+    pergunta: 'Quer verniz localizado? O brilho fica só em partes da arte, como o logo.',
+    opcoes: [
+      { titulo: 'Verniz localizado', descricao: 'Brilho só em partes da arte', valor: 'Panfleto Premium - Verniz Localizado' },
+      { titulo: 'Sem verniz', valor: `${PANFLETO_PREMIUM} — couchê fosco 170g, sem verniz` },
+    ],
+  },
+}
+const PANFLETO_FOLHAS = new Set([
+  'Panfleto couchê 150g com verniz brilho frente e verso',
+  `${PANFLETO_PREMIUM} — couchê 150g, sem verniz`,
+  `${PANFLETO_PREMIUM} — couchê fosco 170g, sem verniz`,
+  'Panfleto Premium - Verniz Localizado',
+])
+// Typed at the start of an item: "panfleto com dobra"/"quero folder" opens
+// the folder cards; "panfleto mais nobre/premium" opens the paper step.
+function atalhoPanfleto(texto: string): 'dobra' | 'nobre' | undefined {
+  const t = normalize(texto)
+  if (/\d/.test(t) || /verniz/.test(t)) return undefined
+  if (/\bfolder|panflet\w* (com )?dobra|com dobra/.test(t)) return 'dobra'
+  if (/panflet|flyer|folheto/.test(t) && /nobre|caprich|sofistic|premium|encorpad/.test(t)) return 'nobre'
+  return undefined
 }
 
 // --- Item novo, carrinho do pedido e acompanhamento (13/12) ---
@@ -6667,8 +6898,12 @@ function guardarItemDoPedido(chatId: string, seq: number): void {
   if (!orc || orc.timestamp < desde) {
     const respostas = log
       .filter((e) => e.chatId === chatId && e.direction === 'in' && (e.seq ?? 0) < seq && e.timestamp >= desde)
-      .map((e) => e.text.trim())
-      .filter((t) => t && !/^[\[🛒⭐🙋📦]/u.test(t) && !NOVO_ITEM.test(t))
+      // Taps are choices too ("[menu] Promocional", "[menu] 1000 unidades").
+      // Greetings and messages set aside as late or repeated are not: on
+      // 14/12 a midnight "Oi" became an order item.
+      .map((e) => e.text.trim().replace(/^\[(menu|botão)\]\s*/, ''))
+      .filter((t) => t && !/^[\[🛒⭐🙋📦]/u.test(t) && !NOVO_ITEM.test(t) && !ehSaudacao(t))
+      .filter((t, i, todas) => todas.indexOf(t) === i)
     if (respostas.length < 2) return
     const texto = `Item (escolhas do cliente, sem valor ainda): ${respostas.join(' · ')}`.slice(0, 500)
     const atual = itensDoPedido.get(chatId)
@@ -6683,8 +6918,13 @@ function guardarItemDoPedido(chatId: string, seq: number): void {
   const texto = orc.text.replace(/\n{2,}/g, '\n').trim().slice(0, 500)
   const atual = itensDoPedido.get(chatId)
   let itens = atual && Date.now() - atual.at < NOVA_CONVERSA_GAP_MS ? atual.itens : []
-  // A summary already lists every item: it replaces what was kept.
-  if (/resumo do pedido/i.test(texto)) itens = []
+  // A summary replaces what was kept only when it lists at least as many
+  // priced items: on 14/12 a summary that left the flyers out replaced them,
+  // and the order lost an item.
+  if (/resumo do pedido/i.test(texto)) {
+    const precos = texto.split('\n').filter((l) => /R\$\s*\d/.test(l) && !/total|entrega|frete|desconto/i.test(l)).length
+    if (precos >= itens.length) itens = []
+  }
   if (!itens.includes(texto)) itens.push(texto)
   itensDoPedido.set(chatId, { itens: itens.slice(-6), at: Date.now() })
   console.log(`pedido: ${itens.length} item(ns) guardado(s) pro resumo final (chatId=${chatId})`)
@@ -6718,7 +6958,28 @@ async function perguntarProduto(chatId: string, pergunta: string, replyTo?: stri
 
 // Asked on 13/12: right after the product, the deadline — with a date that
 // cannot be made, the customer gets the attendant at once.
-const PRAZO_NA_CONVERSA = /\bhoje\b|amanh|depois de amanh|semana que vem|urgente|\bdia \d|\d{1,2}\/\d{1,2}|prazo/i
+const PRAZO_NA_CONVERSA = /\bhoje\b|amanh|depois de amanh|semana que vem|urgente|\bdia \d|\d{1,2}\/\d{1,2}|prazo|pressa/i
+// 14/12 04h30: the deadline was asked three times in one order. What the
+// customer said about it, once, is handed to the model so it is not asked
+// again, for this item or the next ones.
+function prazoCombinado(chatId: string, seq: number): string | undefined {
+  const ini = inicioDaConversa(chatId, seq)
+  const ditos = log.filter(
+    (e) =>
+      e.chatId === chatId &&
+      e.direction === 'in' &&
+      (e.seq ?? 0) <= seq &&
+      e.timestamp >= ini &&
+      !/^\[(atrasada|repetida)\]/.test(e.text) &&
+      PRAZO_NA_CONVERSA.test(e.text),
+  )
+  if (!ditos.length) return undefined
+  return ditos
+    .slice(-2)
+    .map((e) => e.text.replace(/^\[(menu|botão)\]\s*/, '').trim())
+    .join(' · ')
+    .slice(0, 200)
+}
 // 14/12 22h07: a "Prazo normal" from the test an hour earlier skipped the
 // deadline question. Only what was said since this conversation began counts:
 // the last greeting with buttons, the last closed order, or 6 hours ago.
@@ -6760,7 +7021,60 @@ function arredondar(n: number): number {
 }
 // The last summary with a total sent in this conversation, after which no
 // order closed.
-function resumoDaConversa(chatId: string, seq: number): { total: number; at: number } | undefined {
+// "Pelo site" (asked on 14/12): the customer gets the page of each product in
+// the order, so the purchase is one tap away. The products come from what was
+// tapped in the conversation (the carousel sends the exact product title) and,
+// failing that, from the item titles in the summary. The size in the summary
+// picks the right variant, since each size is its own page.
+function urlDoProduto(p: ApiProduct): string | undefined {
+  const u = typeof p.url === 'string' ? p.url.trim() : ''
+  if (!u) return undefined
+  const url = /^https?:\/\//i.test(u) ? u : `https://www.quickgrafica.com.br/produto/${u.replace(/^\/?(produto\/)?/, '')}`
+  return /^https:\/\/(www\.)?quickgrafica\.com\.br\//i.test(url) ? url : undefined
+}
+function linksDoPedido(chatId: string, seq: number, resumo: string): Array<{ titulo: string; url: string }> {
+  const ini = inicioDaConversa(chatId, seq)
+  const comApi = CATALOG_ENTRIES.filter((e) => e.api && urlDoProduto(e.api))
+  const titulos = [...new Set(comApi.map((e) => e.api!.titulo))]
+  const escolhidos = new Set<string>()
+  for (const e of log) {
+    if (e.chatId !== chatId || e.direction !== 'in' || e.timestamp < ini || (e.seq ?? 0) > seq) continue
+    const t = e.text.replace(/^\[(menu|botão)\]\s*/, '').split(' — ')[0].trim()
+    if (titulos.includes(t)) escolhidos.add(t)
+  }
+  if (!escolhidos.size) {
+    const palavras = (x: string): string[] =>
+      normalize(x)
+        .split(/[^a-z0-9]+/)
+        .filter((w) => w.length >= 4 && !['flyers', 'folhetos', 'personalizado', 'personalizada'].includes(w))
+    const itens = resumo.split('\n').filter((l) => /^\*[^*]+\*\s*$/.test(l.trim()) && !/resumo do pedido/i.test(l))
+    for (const item of itens) {
+      const pi = new Set(palavras(item))
+      let melhor: { t: string; n: number } | undefined
+      for (const t of titulos) {
+        const pt = palavras(t)
+        const n = pt.filter((w) => pi.has(w)).length
+        if (n >= Math.min(2, pt.length) && n > 0 && (!melhor || n > melhor.n)) melhor = { t, n }
+      }
+      if (melhor) escolhidos.add(melhor.t)
+    }
+  }
+  const medidas = [...resumo.matchAll(/(\d+(?:[.,]\d+)?)\s*x\s*(\d+(?:[.,]\d+)?)/gi)].map((m) => `${m[1]}x${m[2]}`.replace(/,/g, '.'))
+  const links: Array<{ titulo: string; url: string }> = []
+  for (const t of escolhidos) {
+    const candidatos = comApi.filter((e) => e.api!.titulo === t)
+    const comMedida = candidatos.find((e) => {
+      const f = normalize(String(e.api!.formato ?? '')).replace(/\s+/g, '').replace(/,/g, '.')
+      return medidas.some((m) => f.includes(m))
+    })
+    const escolhido = comMedida ?? candidatos[0]
+    const url = escolhido && urlDoProduto(escolhido.api!)
+    if (url && !links.some((l) => l.url === url)) links.push({ titulo: t, url })
+  }
+  return links.slice(0, 5)
+}
+
+function resumoDaConversa(chatId: string, seq: number): { total: number; at: number; texto: string } | undefined {
   const ini = inicioDaConversa(chatId, seq)
   for (let i = log.length - 1; i >= 0; i--) {
     const e = log[i]
@@ -6769,7 +7083,7 @@ function resumoDaConversa(chatId: string, seq: number): { total: number; at: num
     if (!m) continue
     if ((recentlyClosed.get(chatId) ?? 0) > e.timestamp) return undefined
     const total = toNumber(m[1])
-    return Number.isFinite(total) && total > 0 ? { total, at: e.timestamp } : undefined
+    return Number.isFinite(total) && total > 0 ? { total, at: e.timestamp, texto: e.text } : undefined
   }
   return undefined
 }
@@ -6858,12 +7172,22 @@ async function handleWithAI(chatId: string, wamid: string, userText: string, seq
 const PEDIU_PRECO = /quanto|valor|pre[cç]o|custa|r\$|or[cç]amento|caro|barat/i
 function semPrecoAntesDoResumo(chatId: string, texto: string, userText: string): string {
   if (!/R\$\s*\d/.test(texto)) return texto
-  if (/resumo do pedido|total/i.test(texto)) return texto
+  // Only the real summary carries prices. A bullet list with "R$ 256,00"
+  // used to pass (14/12): the customer saw prices item by item.
+  if (/resumo do pedido|💰\s*\*?total/i.test(texto)) return texto
   if (PEDIU_PRECO.test(userText) || pendingOrder.has(chatId) || negociacaoPix.has(chatId)) return texto
   let tirou = 0
   const linhas = texto.split('\n').map((linha) => {
     const t = linha.trim()
-    if (!t || /^(\[|•|-|\d+[.)])/.test(t)) return linha
+    if (!t || t.startsWith('[')) return linha
+    if (/^(•|-|\d+[.)])/.test(t)) {
+      // A list line keeps its option, without the price.
+      if (!/R\$\s*\d/.test(t) || /entrega|frete|taxa|sedex|correios|motoboy/i.test(t)) return linha
+      tirou++
+      return linha
+        .replace(/\s*[-–—:|]?\s*\(?\s*(a partir de|por|apenas|só)?\s*R\$\s*[\d.,]+(\s*(cada|\/\s*un\w*|por unidade|a unidade|un\.?))?\s*\)?/gi, '')
+        .replace(/\s+$/, '')
+    }
     const frases = t.split(/(?<=[.!?])\s+/)
     const ficam = frases.filter((f) => {
       const preco = /R\$\s*\d/.test(f) && !/entrega|frete|taxa|sedex|correios|motoboy/i.test(f)
@@ -6879,6 +7203,70 @@ function semPrecoAntesDoResumo(chatId: string, texto: string, userText: string):
   return novo
 }
 
+// One question per message (asked on 13/12). On 14/12 the backdrop came as
+// "Qual tamanho? E quantas unidades?" in plain text, with no buttons. The
+// second question waits for the answer to the first; a single question that
+// asks size and quantity together keeps only the size.
+function umaPerguntaSo(chatId: string, texto: string): string {
+  if (/R\$\s*\d/.test(texto)) return texto
+  const paragrafos = texto.split(/\n{2,}/)
+  const ultimo = paragrafos[paragrafos.length - 1]
+  if (/\n\s*(•|-|\d+[.)])/.test(ultimo)) return texto
+  const frases = ultimo.split(/(?<=[?!.])\s+/)
+  // "Tudo certo?", "Beleza?" are not questions that wait for an answer.
+  const real = (f: string): boolean => /\?\s*$/.test(f) && f.trim().split(/\s+/).length > 2
+  let novo = ultimo
+  if (frases.filter(real).length >= 2) {
+    const primeira = frases.findIndex(real)
+    novo = frases.slice(0, primeira + 1).join(' ')
+  }
+  const tamanhoEQuantidade = /(tamanho|medida)[^?]{0,40}\b(e|,)\s*(a |qual a |quantas? )?(quantidade|unidades)|(quantidade|quantas unidades)[^?]{0,40}\b(e|,)\s*(o |qual o )?(tamanho|medida)/i
+  if (tamanhoEQuantidade.test(novo)) novo = novo.replace(/[^.!?]*\?\s*$/, 'Qual tamanho você precisa?')
+  if (novo === ultimo) return texto
+  console.log(`ai: mais de uma pergunta na mensagem — ficou só a primeira (chatId=${chatId})`)
+  return [...paragrafos.slice(0, -1), novo].join('\n\n')
+}
+
+// Quantity buttons (asked on 14/12). Panfleto, folder, cartão, pasta and
+// envelope sell only the quantities on the site: no "Outra quantidade".
+// Everything else (botton, adesivo, caneca...) shows usual round quantities,
+// 10, 25, 50, 100, 150, 200, and "Outra quantidade" last — never ranges like
+// "1 a 99".
+const QTD_FIXA = /panflet|flyer|folheto|folder|cart(a|ã)o(oes|ões)? de visita|cart(o|õ)es de visita|\bpasta|envelope/i
+const QTD_PADRAO = [10, 25, 50, 100, 150, 200, 250, 500, 1000, 2000]
+function ajustarOpcoesQuantidade(chatId: string, input: unknown): void {
+  const data = input as { pergunta?: unknown; opcoes?: unknown }
+  if (!Array.isArray(data?.opcoes) || typeof data.pergunta !== 'string') return
+  if (!/quant|unidades|quantas/i.test(data.pergunta)) return
+  const titulo = (o: unknown): string =>
+    typeof o === 'string' ? o : o && typeof o === 'object' ? String((o as { titulo?: unknown }).titulo ?? (o as { valor?: unknown }).valor ?? '') : ''
+  const recentes = log
+    .filter((e) => e.chatId === chatId)
+    .slice(-10)
+    .map((e) => e.text)
+    .join('\n')
+  if (QTD_FIXA.test(recentes)) {
+    const antes = data.opcoes.length
+    const ficam = data.opcoes.filter((o) => !/^outr[ao]s?\b|personaliz/i.test(titulo(o).trim()))
+    if (ficam.length && ficam.length < antes) {
+      data.opcoes = ficam
+      console.log(`ai: quantidade fixa do site — "Outra quantidade" tirada (chatId=${chatId})`)
+    }
+    return
+  }
+  const faixa = (t: string): boolean => /^\d[\d.]*\s*(a|-|–|até)\s*\d/i.test(t) || /ou mais|\+\s*$|acima de/i.test(t)
+  const titulos = data.opcoes.map(titulo)
+  if (!titulos.some(faixa)) return
+  const minimo = Number((titulos[0].match(/\d[\d.]*/)?.[0] ?? '1').replace(/\./g, '')) || 1
+  const qtds = QTD_PADRAO.filter((n) => n >= minimo).slice(0, 6)
+  if (qtds.length < 3) return
+  data.opcoes = [
+    ...qtds.map((n) => ({ titulo: `${n.toLocaleString('pt-BR')} unidades`, valor: `${n.toLocaleString('pt-BR')} unidades` })),
+    { titulo: 'Outra quantidade', valor: 'Quero outra quantidade' },
+  ]
+  console.log(`ai: faixas de quantidade viraram ${qtds.join(', ')} + outra (chatId=${chatId})`)
+}
+
 async function handleWithAIInterno(
   chatId: string,
   wamid: string,
@@ -6886,7 +7274,7 @@ async function handleWithAIInterno(
   seq: number,
   pushName?: string,
 ): Promise<void> {
-  registrarSemArte(chatId, userText, seq, pushName)
+  if (registrarSemArte(chatId, userText, seq, pushName)) await enviarFichaArte(chatId)
   // Asked on 28/11: a new item is a new product, so Sonnet opens it again
   // (with the carousel) just like at the start of the conversation.
   if (/mais um item|incluir mais|outro (item|produto)|adicionar (mais|outro)|mais (um|algum) produto/i.test(userText)) {
@@ -6905,6 +7293,20 @@ async function handleWithAIInterno(
     if (resumo && ultima && /pagar|pagamento/i.test(ultima.text) && !fechouAgora(chatId)) {
       pendingOrder.set(chatId, { valor: resumo.total, at: Date.now() })
       console.log(`ai: pagamento "${m![3]}" escolhido depois do resumo — botões de fechamento sem chamar a IA (chatId=${chatId})`)
+      if (/site/i.test(m![3])) {
+        const links = linksDoPedido(chatId, seq, resumo.texto)
+        if (links.length) {
+          console.log(`ai: pagamento pelo site — ${links.length} link(s) de produto enviados (chatId=${chatId})`)
+          const texto =
+            (links.length === 1 ? 'Aqui está o link do produto no site, é só abrir e comprar por lá:' : 'Aqui estão os links dos produtos no site, é só abrir e comprar por lá:') +
+            '\n\n' +
+            links.map((l) => `• *${l.titulo}*\n${l.url}`).join('\n\n')
+          const r = await sendText(chatId, texto)
+          if (!r.ok) console.error('ai: send failed:', r.data)
+        } else {
+          console.log(`ai: pagamento pelo site — nenhum produto do resumo achado no catálogo (chatId=${chatId})`)
+        }
+      }
       const buttons = await offersOrderButtons(chatId, 'Posso fechar o pedido? 🙂')
       if (!buttons.ok) await sendText(chatId, 'Posso fechar o pedido? É só me confirmar. 🙂')
       return
@@ -6987,11 +7389,18 @@ async function handleWithAIInterno(
       return
     }
   }
+  // "É urgente" and "Outra data" need the day, and only the day: asked here,
+  // so the model does not ask the whole deadline question again.
+  if (/^(\[menu\]\s*)?(É urgente, preciso antes do prazo normal|Tenho uma data, vou te dizer o dia)$/i.test(userText.trim())) {
+    console.log(`ai: prazo urgente/outra data — pergunta do dia sem chamar a IA (chatId=${chatId})`)
+    await sendText(chatId, /urgente/i.test(userText) ? 'Entendi! Pra qual dia você precisa? 📅' : 'Pode me dizer o dia? 📅')
+    return
+  }
   // Tapped a model in the opening carousel: the deadline comes next (asked
   // on 13/12), unless it was already said or this item joins an order that
   // has one.
   if (
-    CARROSSEL_ABERTURA.some((f) => f.opcoes.some((o) => o.produto === userText.trim())) &&
+    (CARROSSEL_ABERTURA.some((f) => f.opcoes.some((o) => o.produto === userText.trim())) || PANFLETO_FOLHAS.has(userText.trim())) &&
     !itensDoPedidoContext(chatId) &&
     !log.some((e) => e.chatId === chatId && e.direction === 'in' && (e.seq ?? 0) < seq && e.timestamp >= inicioDaConversa(chatId, seq) && PRAZO_NA_CONVERSA.test(e.text))
   ) {
@@ -7025,6 +7434,16 @@ async function handleWithAIInterno(
     return
   }
   {
+    const passo = PASSOS_PANFLETO[userText.trim()]
+    if (passo) {
+      console.log(`ai: panfleto mais nobre — passo "${userText.trim()}" sem chamar a IA (chatId=${chatId})`)
+      turnosSessao.set(chatId, { n: AI_TURNOS_INICIO, at: Date.now() })
+      if (passo.foto) await enviarFotoProduto(chatId, passo.foto)
+      await sendAiOptions(chatId, { pergunta: passo.pergunta, opcoes: passo.opcoes })
+      return
+    }
+  }
+  {
     const tri = respostaDeTriagem(userText)
     if (tri && tri.opcoes.length >= 2) {
       console.log(`ai: resposta da pergunta de filtro — carrossel com ${tri.opcoes.length} modelos sem chamar a IA (chatId=${chatId})`)
@@ -7056,6 +7475,28 @@ async function handleWithAIInterno(
     const abertura = carrosselDeAbertura(userText)
     const itemNovo = novoItemRecente(chatId)
     const inicioDeItem = (buildHistory(chatId, seq).length <= 2 || itemNovo) && !anuncioContext(chatId) && !temMidiaPendente(chatId)
+    const atalho = inicioDeItem ? atalhoPanfleto(userText) : undefined
+    if (atalho) {
+      novoItemEm.delete(chatId)
+      turnosSessao.set(chatId, { n: AI_TURNOS_INICIO, at: Date.now() })
+      if (apresentar) {
+        const r = await sendText(chatId, fraseApresentacao(nomeCliente))
+        if (!r.ok) console.error('ai: send failed:', r.data)
+      }
+      if (atalho === 'nobre') {
+        const passo = PASSOS_PANFLETO['Quero um panfleto mais nobre']
+        console.log(`ai: panfleto mais nobre pedido direto — passo do papel sem chamar a IA (chatId=${chatId})`)
+        if (passo.foto) await enviarFotoProduto(chatId, passo.foto)
+        await sendAiOptions(chatId, { pergunta: passo.pergunta, opcoes: passo.opcoes })
+        return
+      }
+      const tri = respostaDeTriagem('Quero um panfleto com dobra')
+      if (tri) {
+        console.log(`ai: panfleto com dobra pedido direto — folders sem chamar a IA (chatId=${chatId})`)
+        await sendAiOptions(chatId, { pergunta: tri.pergunta, opcoes: tri.opcoes.map((o) => ({ titulo: o.titulo, descricao: o.descricao, valor: o.produto, produto: o.produto })) })
+        return
+      }
+    }
     if (inicioDeItem && (abertura?.triagem || triagemAdesivo(userText))) {
       novoItemEm.delete(chatId)
       const pergunta = abertura?.triagem?.pergunta ?? TRIAGEM_ADESIVO.pergunta
@@ -7153,6 +7594,13 @@ async function handleWithAIInterno(
     if (memoria) extras.push({ type: 'text', text: memoria })
     const carrinho = itensDoPedidoContext(chatId)
     if (carrinho) extras.push({ type: 'text', text: carrinho })
+    const prazo = prazoCombinado(chatId, seq)
+    if (prazo) {
+      extras.push({
+        type: 'text',
+        text: `Prazo já respondido pelo cliente nesta conversa: "${prazo}". Não pergunte o prazo de novo, nem para item novo; se ele disse que é urgente e ainda não deu o dia, pergunte só o dia.`,
+      })
+    }
     const anuncio = anuncioContext(chatId)
     if (anuncio) extras.push({ type: 'text', text: anuncio })
     const system = extras.length ? [...base, ...extras] : base
@@ -7261,6 +7709,7 @@ async function handleWithAIInterno(
           const valor = valorDoOrcamento(replyText)
           if (valor) pendingOrder.set(chatId, { valor, at: Date.now() })
         }
+        replyText = umaPerguntaSo(chatId, replyText)
         const escolha = pedeEscolhaEmTexto(replyText)
         const lista = (escolha ? (opcoesEmLista(replyText) ?? opcoesNaPergunta(replyText)) : null) ?? opcoesDepoisDaPergunta(replyText)
         if (!lista && (await enviarComPerguntaPadrao(chatId, replyText, citar()))) return
@@ -7306,6 +7755,7 @@ async function handleWithAIInterno(
           const sent = await sendText(chatId, intro, citar())
           if (!sent.ok) console.error('ai: send failed:', sent.data)
         }
+        ajustarOpcoesQuantidade(chatId, showOptions.input)
         await sendAiOptions(chatId, showOptions.input, citar())
         return
       }
@@ -7562,12 +8012,54 @@ function registrarEcos(phoneId: string, echoes: WaEcho[], pausar = true): void {
     }
     // Replies from Meta's agent (standby) are not a person taking over: they
     // must not silence Sophia once the agent hands the conversation to us.
-    if (pausar && !emSombra(chatId) && PAUSA_HUMANO_MS > 0) {
+    // An echo that Meta held back for a while (a backlog after the webhook
+    // came back) is not someone answering now: it must not silence Sophia.
+    const tsEco = Number(e.timestamp) * 1000
+    const ecoAntigo = tsEco > 0 && Date.now() - tsEco > 10 * 60_000
+    if (pausar && !ecoAntigo && !emSombra(chatId) && PAUSA_HUMANO_MS > 0) {
       const primeira = !sophiaPausada(chatId)
       pausaHumano.set(chatId, Date.now() + PAUSA_HUMANO_MS)
       if (primeira) console.log(`humano: equipe respondeu pelo app em ${chatId} — Sophia pausada nesse chat`)
     }
   }
+}
+
+// On 14/12 Meta delivered a backlog when the webhook came back: an "Oi" sent
+// at midnight arrived at 04h30 in the middle of an order and became an item,
+// and several messages came twice, each one answered, so Sophia repeated her
+// questions. A message is set aside when (1) a newer one from the same chat
+// was already seen and this one is more than a minute older and arrived late,
+// (2) it is a late greeting in a chat that is already talking, or (3) the same
+// text or tap came again within 20 seconds.
+const ultimoMsgTs = new Map<string, number>()
+const ultimaEntrada = new Map<string, { texto: string; at: number }>()
+function mensagemVelhaOuRepetida(chatId: string, wamid: string, tipo: string, texto: string, metaTs: number): string | undefined {
+  const agora = Date.now()
+  if (Number.isFinite(metaTs) && metaTs > 0) {
+    const ultimo = ultimoMsgTs.get(chatId) ?? 0
+    if (metaTs > ultimo) ultimoMsgTs.set(chatId, metaTs)
+    const atraso = agora - metaTs
+    if (atraso > 2 * 60_000 && ultimo - metaTs > 60_000) return 'atrasada'
+    if (atraso > 10 * 60_000 && ehSaudacao(texto.replace(/^\[[^\]]*\]\s*/, ''))) {
+      const conversaAtiva = log.some((e) => e.chatId === chatId && e.wamid !== wamid && (e.timestamp ?? 0) > agora - 30 * 60_000)
+      if (conversaAtiva) return 'atrasada'
+    }
+  }
+  if (tipo !== 'text' && tipo !== 'interactive' && tipo !== 'button') return undefined
+  const norm = normalize(texto).replace(/\s+/g, ' ').trim()
+  if (!norm) return undefined
+  const quando = Number.isFinite(metaTs) && metaTs > 0 ? metaTs : agora
+  const anterior = ultimaEntrada.get(chatId)
+  ultimaEntrada.set(chatId, { texto: norm, at: quando })
+  if (anterior && anterior.texto === norm && Math.abs(quando - anterior.at) < 20_000) return 'repetida'
+  if (ultimaEntrada.size > 5000) {
+    const velha = ultimaEntrada.keys().next().value
+    if (velha) {
+      ultimaEntrada.delete(velha)
+      ultimoMsgTs.delete(velha)
+    }
+  }
+  return undefined
 }
 
 function parseMessages(payload: WaWebhookPayload): Promise<void>[] {
@@ -7630,7 +8122,7 @@ function parseMessages(payload: WaWebhookPayload): Promise<void>[] {
       if (entry.id) {
         wabaPorNumero.set(numero, entry.id)
         if (numero === PHONE_NUMBER_ID && entry.id !== WABA_ID) WABA_ID = entry.id
-        if (numero === PHONE_NUMBER_ID) garantirModelosPedido(entry.id)
+        if (numero === PHONE_NUMBER_ID && CONSULTA_PEDIDOS_SITE) garantirModelosPedido(entry.id)
         // Creates the "Falar com equipe" template ahead of the first tap, so
         // Meta's approval is usually done by the time someone needs it.
         if (EQUIPE_WHATSAPP && !modeloStatus.has(entry.id)) void statusModeloAviso(entry.id)
@@ -7696,7 +8188,14 @@ function parseMessages(payload: WaWebhookPayload): Promise<void>[] {
           case 'interactive': {
             const reply = msg.interactive?.button_reply ?? msg.interactive?.list_reply
             enqueue({ ...base, text: reply?.title })
-            logText = msg.interactive?.type === 'nfm_reply' ? '[ficha de cadastro preenchida]' : reply?.title ? `[menu] ${reply.title}` : '[menu]'
+            logText =
+              msg.interactive?.type === 'nfm_reply'
+                ? /"flow_token"\s*:\s*"arte\|/.test(msg.interactive.nfm_reply?.response_json ?? '')
+                  ? '[ficha da arte preenchida]'
+                  : '[ficha de cadastro preenchida]'
+                : reply?.title
+                  ? `[menu] ${reply.title}`
+                  : '[menu]'
             break
           }
           case 'button': {
@@ -7712,6 +8211,10 @@ function parseMessages(payload: WaWebhookPayload): Promise<void>[] {
         }
 
         const ts = Date.now()
+        // Late or repeated deliveries (see mensagemVelhaOuRepetida) are logged
+        // with a mark, so the history and the order items know to skip them.
+        const descartar = msg.type === 'reaction' ? undefined : mensagemVelhaOuRepetida(chatId, msg.id, msg.type, logText, Number(msg.timestamp) * 1000)
+        if (descartar) logText = `[${descartar}] ${logText}`
         const seq = logMessage({ direction: 'in', chatId, pushName, text: logText, timestamp: ts, wamid: msg.id })
         if (msg.type !== 'reaction') tocarCliente(chatId, pushName, msg.referral?.ctwa_clid, msg.referral)
 
@@ -7735,6 +8238,10 @@ function parseMessages(payload: WaWebhookPayload): Promise<void>[] {
             const oldest = processedForAI.values().next().value
             if (oldest) processedForAI.delete(oldest)
           }
+          if (descartar) {
+            console.log(`entrada: mensagem ${descartar} em ${chatId} — Sophia não respondeu de novo`)
+            continue
+          }
 
           if (msg.type === 'button' && msg.button?.payload?.startsWith('wiz|')) {
             // A carousel card's "Escolher" tap, if WhatsApp delivers it in the
@@ -7749,6 +8256,9 @@ function parseMessages(payload: WaWebhookPayload): Promise<void>[] {
             const wizId = msg.interactive?.button_reply?.id ?? msg.interactive?.list_reply?.id
             if (wizId?.startsWith('wiz|')) {
               pending.push(enqueueForChat(chatId, () => handleWizardTap(chatId, wizId, msg.id, pushName)))
+            } else if (msg.interactive?.type === 'nfm_reply' && /"flow_token"\s*:\s*"arte\|/.test(msg.interactive.nfm_reply?.response_json ?? '')) {
+              const resposta = msg.interactive.nfm_reply?.response_json
+              pending.push(enqueueForChat(chatId, () => receberFichaArte(chatId, resposta, msg.id, pushName)))
             } else if (msg.interactive?.type === 'nfm_reply' && /"flow_token"\s*:\s*"cadastro\|/.test(msg.interactive.nfm_reply?.response_json ?? '')) {
               const resposta = msg.interactive.nfm_reply?.response_json
               pending.push(enqueueForChat(chatId, () => receberFicha(chatId, resposta, msg.id, pushName)))
