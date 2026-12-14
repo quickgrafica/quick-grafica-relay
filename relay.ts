@@ -4445,6 +4445,19 @@ const MODELO_PEDIDO_ENTREGA: ModeloAviso = {
   exemplo: ['Maria', '7178', 'Correios - PAC'],
 }
 
+// The account id usually arrives only with the first webhook (no env var),
+// so this runs from there too, once per account.
+const modelosPedidoGarantidos = new Set<string>()
+function garantirModelosPedido(waba: string): void {
+  if (!waba || modelosPedidoGarantidos.has(waba)) return
+  modelosPedidoGarantidos.add(waba)
+  for (const def of [MODELO_PEDIDO_RETIRADA, MODELO_PEDIDO_ENTREGA]) {
+    void statusModeloAviso(waba, false, def).then((r) =>
+      console.log(`avisos-pedido: modelo "${def.nome}" — ${r.status}${r.motivo ? ` (${r.motivo})` : ''}`),
+    )
+  }
+}
+
 async function statusModeloAviso(waba: string, forcar = false, def: ModeloAviso = MODELO_AVISO_V1): Promise<{ status: string; motivo?: string }> {
   if (!waba) return { status: 'SEM_WABA', motivo: 'conta do WhatsApp (WABA) ainda desconhecida' }
   const chaveCache = def === MODELO_AVISO_V1 ? waba : `${waba}|${def.nome}`
@@ -7617,6 +7630,7 @@ function parseMessages(payload: WaWebhookPayload): Promise<void>[] {
       if (entry.id) {
         wabaPorNumero.set(numero, entry.id)
         if (numero === PHONE_NUMBER_ID && entry.id !== WABA_ID) WABA_ID = entry.id
+        if (numero === PHONE_NUMBER_ID) garantirModelosPedido(entry.id)
         // Creates the "Falar com equipe" template ahead of the first tap, so
         // Meta's approval is usually done by the time someone needs it.
         if (EQUIPE_WHATSAPP && !modeloStatus.has(entry.id)) void statusModeloAviso(entry.id)
@@ -9357,13 +9371,7 @@ async function sondarCodigosSituacao(paginas = 8): Promise<void> {
 serve({ fetch: app.fetch, port: PORT }, (info) => {
   console.log(`whatsapp relay listening on :${info.port}`)
   if (EQUIPE_WHATSAPP && WABA_ID) void statusModeloAviso(WABA_ID)
-  if (WABA_ID) {
-    for (const def of [MODELO_PEDIDO_RETIRADA, MODELO_PEDIDO_ENTREGA]) {
-      void statusModeloAviso(WABA_ID, false, def).then((r) =>
-        console.log(`avisos-pedido: modelo "${def.nome}" — ${r.status}${r.motivo ? ` (${r.motivo})` : ''}`),
-      )
-    }
-  }
+  if (WABA_ID) garantirModelosPedido(WABA_ID)
   if (WABA_ID) void garantirFichaCadastro(WABA_ID)
   // Load the live catalog after the port is open, so a slow or failing API
   // never delays or blocks startup — the static snapshot answers until it
