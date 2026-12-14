@@ -9006,24 +9006,33 @@ process.on('SIGINT', () => shutdown('SIGINT'))
 // never a customer's data — so the order-status lookup can be planned.
 // ── Pedidos do site (Imprimastore) ─────────────────────────────────────────
 // 14/12: a situação fica em cada item (itens[].status), como número interno
-// do site, que NÃO segue a ordem da lista do painel. Confirmados pelo usuário
-// no painel: 2 = Em produção (pedido 7204) e 11 = Entregue (pedido 7205).
-// Os outros ficam como "situação N" até ele conferir os exemplos que a sonda
-// abaixo lista no log. Enquanto isso, os avisos vão só para o número da equipe
-// (AVISOS_CLIENTE_ATIVOS = false) e a Sophia só responde a consulta do cliente
-// quando todos os itens têm situação conhecida. Nada de cliente vai para o
+// do site, que NÃO segue a ordem da lista do painel. Conferidos pelo usuário
+// no painel, um pedido de exemplo por código (sonda de 14/12). Códigos fora
+// desta tabela aparecem como "situação N": a Sophia não responde a consulta
+// do cliente com eles (vai para a equipe). Os avisos vão só para o número da
+// equipe enquanto AVISOS_CLIENTE_ATIVOS = false. Nada de cliente vai para o
 // log: só número do pedido e código da situação.
 const SITUACOES_PEDIDO: Record<string, string> = {
+  '0': 'Aguardando confirmação do pagamento',
   '2': 'Em produção',
+  '3': 'Em impressão',
+  '5': 'Disponível para retirada',
+  '6': 'Material retirado',
+  '7': 'Cancelado',
+  '8': 'Cancelado pelo cliente',
+  '9': 'Aguardando envio',
+  '10': 'Em transporte',
   '11': 'Entregue',
+  '13': 'Rejeitado',
 }
 const AVISOS_CLIENTE_ATIVOS = false
-// Preencher quando os códigos de "Disponível para retirada" e "Em transporte"
-// forem confirmados no painel.
-const SIT_PRONTO = new Set<string>([])
-const SIT_TRANSPORTE = new Set<string>([])
-const SIT_FINALIZADO = new Set(['11'])
-const SIT_CANCELADO = new Set<string>([])
+const SIT_PRONTO = new Set(['5'])
+const SIT_TRANSPORTE = new Set(['10'])
+const SIT_FINALIZADO = new Set(['6', '11'])
+const SIT_CANCELADO = new Set(['7', '8', '13'])
+// Sobe quando a tabela muda: o próximo ciclo grava um novo ponto de partida
+// em vez de tratar a correção como mudança de situação dos pedidos.
+const VERSAO_SITUACOES = 2
 
 interface PedidoSite { id: string; cliente: string; freteTipo: string; rastreio: string; codigos: string[] }
 type FasePedido = 'pronto' | 'transporte' | 'finalizado' | 'cancelado' | 'andamento'
@@ -9174,7 +9183,7 @@ async function avisoTesteEquipe(titulo: string, pedido: string, detalhe: string,
 // doesn't send them again.
 interface EstadoPedido { fase: FasePedido; avisos: Partial<Record<'pronto' | 'transporte' | 'feedback', number>> }
 const AVISOS_PEDIDOS_FILE = `${DATA_DIR}/avisos-pedidos.json`
-let avisosPedidos: { base?: number; pedidos: Record<string, EstadoPedido> } = { pedidos: {} }
+let avisosPedidos: { base?: number; versao?: number; pedidos: Record<string, EstadoPedido> } = { pedidos: {} }
 try {
   avisosPedidos = JSON.parse(readFileSync(AVISOS_PEDIDOS_FILE, 'utf8'))
   if (!avisosPedidos.pedidos) avisosPedidos.pedidos = {}
@@ -9198,7 +9207,7 @@ async function verificarPedidos(): Promise<void> {
   verificandoPedidos = true
   try {
     const lista = await pedidosRecentes(50)
-    const primeiraVez = !avisosPedidos.base
+    const primeiraVez = !avisosPedidos.base || avisosPedidos.versao !== VERSAO_SITUACOES
     if (primeiraVez) {
       for (const p of lista) {
         const fase = fasePedido(p)
@@ -9207,6 +9216,7 @@ async function verificarPedidos(): Promise<void> {
         avisosPedidos.pedidos[p.id] = { fase, avisos: { pronto: 1, transporte: 1, feedback: 1 } }
       }
       avisosPedidos.base = Date.now()
+      avisosPedidos.versao = VERSAO_SITUACOES
       salvarAvisosPedidos()
       const resumo = lista.slice(0, 12).map((p) => `nº ${p.id}: ${situacaoLegivel(p)}`).join(' · ')
       console.log(`pedidos: ponto de partida gravado com ${lista.length} pedidos — ${resumo}`)
@@ -9334,7 +9344,6 @@ serve({ fetch: app.fetch, port: PORT }, (info) => {
   void refreshCatalogFromApi()
   setInterval(() => void refreshCatalogFromApi(), CATALOG_REFRESH_MS)
   setTimeout(() => void verificarPedidos(), 60 * 1000)
-  setTimeout(() => void sondarCodigosSituacao(), 30 * 1000)
   setInterval(() => { if (horaDeVerificarPedidos()) void verificarPedidos() }, 60 * 60 * 1000)
   setInterval(() => void verificarRetomadas().catch((err) => console.error('retomada:', err)), 10 * 60 * 1000)
 })
