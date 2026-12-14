@@ -9005,24 +9005,25 @@ process.on('SIGINT', () => shutdown('SIGINT'))
 // for orders? Logs only the HTTP status and the field names of one record —
 // never a customer's data — so the order-status lookup can be planned.
 // ── Pedidos do site (Imprimastore) ─────────────────────────────────────────
-// 14/12: a situação fica em cada item (itens[].status), como número. A lista
-// do painel, na ordem, é a hipótese do código (1 = primeira). Os 6, 7 e 11 dos
-// pedidos recentes batem com Disponível para retirada, Material retirado e
-// Entregue. Enquanto o usuário confere com o painel, os avisos vão só para o
-// número da equipe (AVISOS_CLIENTE_ATIVOS = false). Nada de cliente vai para
-// o log: só número do pedido e situação.
+// 14/12: a situação fica em cada item (itens[].status), como número interno
+// do site, que NÃO segue a ordem da lista do painel. Confirmados pelo usuário
+// no painel: 2 = Em produção (pedido 7204) e 11 = Entregue (pedido 7205).
+// Os outros ficam como "situação N" até ele conferir os exemplos que a sonda
+// abaixo lista no log. Enquanto isso, os avisos vão só para o número da equipe
+// (AVISOS_CLIENTE_ATIVOS = false) e a Sophia só responde a consulta do cliente
+// quando todos os itens têm situação conhecida. Nada de cliente vai para o
+// log: só número do pedido e código da situação.
 const SITUACOES_PEDIDO: Record<string, string> = {
-  '1': 'Aguardando confirmação do pagamento', '2': 'Pendente', '3': 'Em produção', '4': 'Em impressão',
-  '5': 'Em acabamento', '6': 'Disponível para retirada', '7': 'Material retirado', '8': 'Rejeitado',
-  '9': 'Aguardando envio', '10': 'Em transporte', '11': 'Entregue', '12': 'Despachado', '13': 'Cancelado',
-  '14': 'Cancelado pelo cliente', '15': 'Em análise', '16': 'Pedido realizado, aguardando aprovação',
-  '17': 'Entregue ao cliente pelo motorista', '18': 'Em fase final de produção', '19': 'Produção concluída, em separação',
+  '2': 'Em produção',
+  '11': 'Entregue',
 }
 const AVISOS_CLIENTE_ATIVOS = false
-const SIT_PRONTO = new Set(['6'])
-const SIT_TRANSPORTE = new Set(['10', '12'])
-const SIT_FINALIZADO = new Set(['7', '11', '17'])
-const SIT_CANCELADO = new Set(['8', '13', '14'])
+// Preencher quando os códigos de "Disponível para retirada" e "Em transporte"
+// forem confirmados no painel.
+const SIT_PRONTO = new Set<string>([])
+const SIT_TRANSPORTE = new Set<string>([])
+const SIT_FINALIZADO = new Set(['11'])
+const SIT_CANCELADO = new Set<string>([])
 
 interface PedidoSite { id: string; cliente: string; freteTipo: string; rastreio: string; codigos: string[] }
 type FasePedido = 'pronto' | 'transporte' | 'finalizado' | 'cancelado' | 'andamento'
@@ -9263,6 +9264,11 @@ async function responderAcompanhamento(chatId: string, texto: string): Promise<b
       console.log(`pedidos: consulta do nº ${num} — telefone ${tel ? 'diferente' : 'não achado'}, vai pra equipe (chatId=${chatId})`)
       return false
     }
+    const desconhecidos = [...new Set(p.codigos.filter((c) => !(c in SITUACOES_PEDIDO)))]
+    if (!p.codigos.length || desconhecidos.length) {
+      console.log(`pedidos: consulta do nº ${num} — situação ainda não mapeada (${desconhecidos.join(',') || 'sem itens'}), vai pra equipe (chatId=${chatId})`)
+      return false
+    }
     const fase = fasePedido(p)
     let msg = `Achei! Seu pedido nº ${p.id} está assim: *${situacaoLegivel(p)}*.`
     if (fase === 'pronto') msg += '\n\nJá pode retirar, de segunda a sexta, das 8h30 às 18h30. 🙂'
@@ -9277,6 +9283,47 @@ async function responderAcompanhamento(chatId: string, texto: string): Promise<b
   }
 }
 
+// Sonda de 14/12: para cada código de situação que aparece nos pedidos mais
+// novos, um pedido de exemplo, para o usuário conferir no painel qual nome
+// cada código tem. Só número do pedido e código vão para o log.
+async function sondarCodigosSituacao(paginas = 8): Promise<void> {
+  if (!raizApiSite()) return
+  try {
+    const primeira = await getApiSite('/pedidos?pagina=1')
+    if (primeira.status !== 200) throw new Error(`HTTP ${primeira.status}`)
+    const d = (primeira.data ?? {}) as { paginacao?: { total_paginas?: unknown } }
+    const total = Number(d.paginacao?.total_paginas) || 1
+    const porCodigo = new Map<string, { exemplos: number[]; itens: number }>()
+    let lidos = 0
+    for (let pg = total; pg > Math.max(1, total - paginas); pg--) {
+      const r = await getApiSite(`/pedidos?pagina=${pg}`)
+      const dd = (r.data ?? {}) as { registros?: unknown[] }
+      for (const reg of Array.isArray(dd.registros) ? dd.registros : []) {
+        const p = lerPedidoSite(reg)
+        if (!p) continue
+        lidos++
+        for (const c of p.codigos) {
+          const e = porCodigo.get(c) ?? { exemplos: [], itens: 0 }
+          e.itens++
+          const id = Number(p.id)
+          if (!e.exemplos.includes(id)) e.exemplos.push(id)
+          porCodigo.set(c, e)
+        }
+      }
+    }
+    const linhas = [...porCodigo.entries()]
+      .sort((a, b) => Number(a[0]) - Number(b[0]))
+      .map(([c, e]) => {
+        const ex = e.exemplos.sort((x, y) => y - x).slice(0, 3).join(', ')
+        return `código ${c}${SITUACOES_PEDIDO[c] ? ` (${SITUACOES_PEDIDO[c]})` : ''} → pedidos nº ${ex} · ${e.itens} item(ns)`
+      })
+    console.log(`situações: ${lidos} pedidos lidos nas ${Math.min(paginas, total)} últimas páginas`)
+    for (const l of linhas) console.log(`situações: ${l}`)
+  } catch (err) {
+    console.error('situações: não consegui ler os pedidos:', (err as Error).message)
+  }
+}
+
 serve({ fetch: app.fetch, port: PORT }, (info) => {
   console.log(`whatsapp relay listening on :${info.port}`)
   if (EQUIPE_WHATSAPP && WABA_ID) void statusModeloAviso(WABA_ID)
@@ -9287,6 +9334,7 @@ serve({ fetch: app.fetch, port: PORT }, (info) => {
   void refreshCatalogFromApi()
   setInterval(() => void refreshCatalogFromApi(), CATALOG_REFRESH_MS)
   setTimeout(() => void verificarPedidos(), 60 * 1000)
+  setTimeout(() => void sondarCodigosSituacao(), 30 * 1000)
   setInterval(() => { if (horaDeVerificarPedidos()) void verificarPedidos() }, 60 * 60 * 1000)
   setInterval(() => void verificarRetomadas().catch((err) => console.error('retomada:', err)), 10 * 60 * 1000)
 })
