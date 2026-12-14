@@ -9396,6 +9396,16 @@ async function checarLigacaoMeta(): Promise<void> {
         for (const id of sc?.target_ids ?? []) wabas.add(String(id))
     }
     if (WABA_ID) wabas.add(WABA_ID)
+    for (const w of wabaPorNumero.values()) if (w) wabas.add(String(w))
+    // Conta onde a ficha foi criada em 14/12 (vista nos registros).
+    wabas.add('26191312660455761')
+    // Contas da empresa dona do app, quando o token tem acesso a ela.
+    const empresa = String(dbg.data?.data?.profile_id ?? '') || '224832968297436'
+    for (const ed of ['owned_whatsapp_business_accounts', 'client_whatsapp_business_accounts']) {
+      const r = await graphGet(`${empresa}/${ed}?fields=id&limit=25`)
+      for (const w of r.data?.data ?? []) if (w?.id) wabas.add(String(w.id))
+      if (r.status !== 200) console.log(`meta: ${ed} → ${r.status} ${r.data?.error?.message ?? ''}`)
+    }
     console.log(`meta: token ${valido === false ? 'INVÁLIDO' : 'válido'} · app ${appId || '?'} · contas do WhatsApp: ${[...wabas].join(', ') || 'nenhuma'}`)
     if (!WABA_ID && wabas.size === 1) {
       WABA_ID = [...wabas][0]
@@ -9407,6 +9417,9 @@ async function checarLigacaoMeta(): Promise<void> {
       const ids = apps.map((a) => String(a?.whatsapp_business_api_data?.id ?? a?.id ?? ''))
       const nomes = apps.map((a) => String(a?.whatsapp_business_api_data?.name ?? a?.name ?? '?'))
       console.log(`meta: conta ${waba} · apps inscritos (${r.status}): ${nomes.join(', ') || 'nenhum'}`)
+      const tel = await graphGet(`${waba}/phone_numbers?fields=id,status`)
+      const nums = (tel.data?.data ?? []).map((n: any) => `${n.id}${n.id === PHONE_NUMBER_ID ? ' (principal)' : ''} ${n.status ?? ''}`)
+      console.log(`meta: conta ${waba} · números: ${nums.join(' · ') || `nenhum (${tel.status})`}`)
       if (r.status === 200 && appId && !ids.includes(appId)) {
         const sub = await wabaSubscribedApps(waba, 'POST')
         console.log(`meta: conta ${waba} · app não estava inscrito, reinscrevendo → ${sub.status} ${JSON.stringify(sub.data)}`)
