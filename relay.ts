@@ -3824,6 +3824,33 @@ function organizarTexto(texto: string): string {
   return t
 }
 
+// 14/12 22h07: a summary went out with R$ 1.289,80 for items that add up to
+// R$ 1.279,80. The total of a summary is the sum of its item values and its
+// delivery fees, worked out here. Left alone when a discount is in the text.
+function corrigirTotal(texto: string): string {
+  if (!/total/i.test(texto) || /desconto/i.test(texto)) return texto
+  let soma = 0
+  let itens = 0
+  for (const l of texto.split('\n')) {
+    if (/total/i.test(l)) continue
+    const v = l.match(/valor:?\s*\*?\s*R\$\s*([\d.]+,\d{2})/i)
+    if (v) {
+      soma += toNumber(v[1])
+      itens++
+    }
+    for (const a of l.matchAll(/\(\+\s*R\$\s*([\d.]+,\d{2})\)/g)) soma += toNumber(a[1])
+  }
+  if (!itens || !Number.isFinite(soma)) return texto
+  return texto.replace(/(total:?\s*\*?\s*)R\$\s*([\d.]+,\d{2})/i, (m, pre: string, val: string) => {
+    if (Math.abs(toNumber(val) - soma) < 0.01) return m
+    console.log(`total: corrigido de R$ ${val} para ${brl(soma)}`)
+    return `${pre}${brl(arredondarTotal(soma))}`
+  })
+}
+function arredondarTotal(n: number): number {
+  return Math.round(n * 100) / 100
+}
+
 async function sendText(
   to: string,
   text: string,
@@ -3835,7 +3862,7 @@ async function sendText(
     return { ok: false, status: 0, data: { error: 'empty text' } }
   }
 
-  const parts = splitForWhatsApp(organizarTexto(clean))
+  const parts = splitForWhatsApp(organizarTexto(corrigirTotal(clean)))
   let last: { ok: boolean; status: number; data: unknown } = { ok: false, status: 0, data: null }
 
   for (let i = 0; i < parts.length; i++) {
@@ -4596,6 +4623,12 @@ async function handleWizardTap(chatId: string, id: string, replyTo?: string, pus
       await sendText(chatId, 'Claro! Me conta o que você precisa que eu já vejo pra você. 🙂', replyTo)
       return
     }
+    if (id === 'wiz|pix|ok' || id === 'wiz|pix|mais') {
+      logMessage({ direction: 'in', chatId, text: id === 'wiz|pix|ok' ? '[botão] Aceitou o desconto no Pix' : '[botão] Pediu um desconto maior', timestamp: Date.now() })
+      const feito = id === 'wiz|pix|ok' ? await aceitarDescontoPix(chatId, replyTo) : await insistiuDescontoPix(chatId, replyTo, pushName)
+      if (!feito) await sendText(chatId, 'Esse desconto já foi combinado por aqui. 🙂 Se quiser, é só me dizer como prefere seguir.', replyTo)
+      return
+    }
     // 13/12: the three buttons under the opening greeting.
     if (id === 'wiz|montar') {
       logMessage({ direction: 'in', chatId, text: '🛒 Cliente tocou em "Montar pedido agora"', timestamp: Date.now() })
@@ -4703,6 +4736,8 @@ async function handleWizardTap(chatId: string, id: string, replyTo?: string, pus
       )
       itensDoPedido.delete(chatId)
       novoItemEm.delete(chatId)
+      negociacaoPix.delete(chatId)
+      inicioItemEm.delete(chatId)
       return
     }
     if (id.startsWith('wiz|opt|')) {
@@ -6062,7 +6097,7 @@ function semFraseCortada(text: string): string {
 
 // "Oi", "olá, tudo bem?", "bom dia!", "boa tarde Sophia" — a greeting and
 // nothing else. Anything with a request in it ("oi, quero banner") is not one.
-const SAUDACAO = /^(oi+e?|ol[aá]+|opa|e a[ií]|eai|hey|hello|hi|bom dia|boa tarde|boa noite|tudo bem|td bem|tudo bom|como vai|sophia|quick|gr[aá]fica|pessoal|amig[oa]|moc[ao]|ok)$/
+const SAUDACAO = /^(oi+e?|ol[aá]+|opa|e a[ií]|eai|hey|hello|hi|bom dia|boa tarde|boa noite|tudo bem|td bem|tudo bom|como vai|sophia|quick|gr[aá]fica|pessoal|amig[oa]|moc[ao])$/
 function ehSaudacao(texto: string): boolean {
   const partes = normalize(texto)
     .replace(/[^a-z\s]/g, ' ')
@@ -6092,7 +6127,17 @@ function primeiroNome(nome?: string): string {
 // modelos fixos (títulos exatos da busca, os mesmos de instrucoes.md), então
 // a primeira pergunta sai daqui, de graça, e a conversa segue no Haiku.
 // Só quando o cliente não disse modelo, tamanho nem quantidade (sem dígitos).
-const CARROSSEL_ABERTURA: Array<{ re: RegExp; pergunta: string; opcoes: Array<{ titulo: string; produto: string; descricao: string }> }> = [
+// 14/12: families with many models first get one question that narrows the
+// carousel (asked by the owner): cartão and panfleto pick a price range here,
+// with no model call. Banner, botton and small families go straight to the
+// carousel, since customers do not know the banner names apart.
+type GrupoTriagem = { titulo: string; descricao?: string; valor: string; modelos: string[] }
+const CARROSSEL_ABERTURA: Array<{
+  re: RegExp
+  pergunta: string
+  opcoes: Array<{ titulo: string; produto: string; descricao: string }>
+  triagem?: { pergunta: string; grupos: GrupoTriagem[] }
+}> = [
   {
     re: /panflet|flyer|folheto/i,
     pergunta: 'Qual tipo de panfleto você prefere?',
@@ -6100,7 +6145,15 @@ const CARROSSEL_ABERTURA: Array<{ re: RegExp; pergunta: string; opcoes: Array<{ 
       { titulo: 'Promocional', produto: 'Panfletos, Flyers e Folhetos - Promocional', descricao: 'O mais em conta, pra distribuir' },
       { titulo: 'Tradicional', produto: 'Panfletos, Flyers e Folhetos - Tradicional', descricao: 'Papel um pouco mais firme' },
       { titulo: 'Premium', produto: 'Panfletos, Flyers e Folhetos - Premium', descricao: 'Encorpado, pra impressionar' },
+      { titulo: 'Premium com Verniz', produto: 'Panfleto Premium - Verniz Localizado', descricao: 'Fosco 170g, brilho só em partes da arte' },
     ],
+    triagem: {
+      pergunta: 'Esse panfleto é pra distribuir em quantidade ou você quer algo mais caprichado?',
+      grupos: [
+        { titulo: 'Mais em conta', descricao: 'Pra distribuir em quantidade', valor: 'Quero um panfleto mais em conta', modelos: ['Promocional', 'Tradicional'] },
+        { titulo: 'Mais caprichado', descricao: 'Papel encorpado, com verniz', valor: 'Quero um panfleto mais caprichado', modelos: ['Premium', 'Premium com Verniz'] },
+      ],
+    },
   },
   {
     re: /banner|baner/i,
@@ -6128,8 +6181,45 @@ const CARROSSEL_ABERTURA: Array<{ re: RegExp; pergunta: string; opcoes: Array<{ 
       { titulo: 'Holográfico', produto: 'Cartão de visita Holográfico', descricao: 'Efeito furta-cor' },
       { titulo: 'Duplo', produto: 'Cartão de visita Duplo', descricao: 'Dobrado, 18x5cm aberto' },
     ],
+    triagem: {
+      pergunta: 'Você prefere um cartão mais em conta ou mais sofisticado?',
+      grupos: [
+        { titulo: 'Mais em conta', valor: 'Quero um cartão de visita mais em conta', modelos: ['Promocional', 'Express'] },
+        { titulo: 'Mais sofisticado', valor: 'Quero um cartão de visita mais sofisticado', modelos: ['Premium', 'Verniz Localizado', 'Hot Stamping', 'Duplo'] },
+        { titulo: 'Papel especial', valor: 'Quero um cartão de visita em papel especial', modelos: ['Kraft', 'Reciclato', 'PVC', 'Holográfico'] },
+      ],
+    },
   },
 ]
+
+// Adesivo has too many products for one carousel: the use comes first, and
+// the answer goes to the model, which already maps use → material and sends
+// only the models that fit.
+const TRIAGEM_ADESIVO = {
+  re: /adesivo|sticker/i,
+  ja: /papel|vinil|transparent|metaliz|hologr|vitrine|piso|parede|jatead|blockout|perfurad|lacre|r[oó]tulo|etiqueta|redond|quadrad|cartela|folha|dtf|carro/i,
+  pergunta: 'Pra que você vai usar o adesivo?',
+  opcoes: [
+    { titulo: 'Embalagem/produto', descricao: 'Lugar seco, sem contato com água', valor: 'Vou usar o adesivo em embalagem ou produto, em lugar seco' },
+    { titulo: 'Vai molhar', descricao: 'Geladeira, garrafa, área externa', valor: 'O adesivo vai ter contato com água ou umidade' },
+    { titulo: 'Algo que se destaque', descricao: 'Metalizado, holográfico', valor: 'Quero um adesivo que se destaque, com brilho ou efeito' },
+    { titulo: 'Vitrine ou vidro', valor: 'O adesivo é pra vitrine ou vidro' },
+    { titulo: 'Parede ou chão', valor: 'O adesivo é pra parede ou chão' },
+    { titulo: 'Carro ou área grande', valor: 'O adesivo é pra carro ou área grande' },
+    { titulo: 'Ainda não sei', descricao: 'Me ajuda a escolher', valor: 'Ainda não sei qual adesivo, me ajuda a escolher' },
+  ],
+}
+function triagemAdesivo(texto: string): boolean {
+  return !/\d/.test(texto) && TRIAGEM_ADESIVO.re.test(texto) && !TRIAGEM_ADESIVO.ja.test(texto)
+}
+function respostaDeTriagem(texto: string): { pergunta: string; opcoes: Array<{ titulo: string; produto: string; descricao: string }> } | undefined {
+  const t = texto.trim()
+  for (const fam of CARROSSEL_ABERTURA) {
+    const g = fam.triagem?.grupos.find((x) => x.valor === t)
+    if (g) return { pergunta: fam.pergunta, opcoes: fam.opcoes.filter((o) => g.modelos.includes(o.titulo)) }
+  }
+  return undefined
+}
 
 function carrosselDeAbertura(texto: string): (typeof CARROSSEL_ABERTURA)[number] | undefined {
   if (/\d/.test(texto)) return undefined
@@ -6202,11 +6292,29 @@ function novoItemRecente(chatId: string): boolean {
   const t = novoItemEm.get(chatId)
   return !!t && Date.now() - t < NOVO_ITEM_TTL_MS
 }
+// Where the item being added started: price is now shown only in the final
+// summary (14/12), so an item is kept from the customer's own answers.
+const inicioItemEm = new Map<string, number>()
 function guardarItemDoPedido(chatId: string, seq: number): void {
+  const desde = Math.max(inicioItemEm.get(chatId) ?? 0, inicioDaConversa(chatId, seq))
+  inicioItemEm.set(chatId, Date.now())
   const orc = log
     .filter((e) => e.chatId === chatId && e.direction === 'out' && (e.seq ?? 0) < seq && /R\$\s*\d/.test(e.text) && /resumo|valor|total|fica(m)?\b/i.test(e.text))
     .pop()
-  if (!orc) return
+  if (!orc || orc.timestamp < desde) {
+    const respostas = log
+      .filter((e) => e.chatId === chatId && e.direction === 'in' && (e.seq ?? 0) < seq && e.timestamp >= desde)
+      .map((e) => e.text.trim())
+      .filter((t) => t && !/^[\[🛒⭐🙋📦]/u.test(t) && !NOVO_ITEM.test(t))
+    if (respostas.length < 2) return
+    const texto = `Item (escolhas do cliente, sem valor ainda): ${respostas.join(' · ')}`.slice(0, 500)
+    const atual = itensDoPedido.get(chatId)
+    const itens = atual && Date.now() - atual.at < NOVA_CONVERSA_GAP_MS ? atual.itens : []
+    if (!itens.includes(texto)) itens.push(texto)
+    itensDoPedido.set(chatId, { itens: itens.slice(-6), at: Date.now() })
+    console.log(`pedido: ${itens.length} item(ns) guardado(s) pelas escolhas do cliente (chatId=${chatId})`)
+    return
+  }
   // A quote of an order that already closed is not part of the next one.
   if ((recentlyClosed.get(chatId) ?? 0) > orc.timestamp) return
   const texto = orc.text.replace(/\n{2,}/g, '\n').trim().slice(0, 500)
@@ -6222,9 +6330,9 @@ function itensDoPedidoContext(chatId: string): string | undefined {
   const c = itensDoPedido.get(chatId)
   if (!c || Date.now() - c.at > NOVA_CONVERSA_GAP_MS) return undefined
   return (
-    'Itens já orçados neste pedido — continuam no pedido mesmo que tenham saído do histórico. Não refaça nem tire nenhum: ' +
-    'no resumo final liste todos, cada um com o seu valor, junto com o item novo, e some o total.\n' +
-    c.itens.map((t, i) => `Orçamento ${i + 1}: ${t}`).join('\n')
+    'Itens já montados neste pedido — continuam no pedido mesmo que tenham saído do histórico. Não refaça nem tire nenhum: ' +
+    'no resumo final liste todos, cada um com o seu valor (calcule o de quem ainda não tem), junto com o item novo, e some o total.\n' +
+    c.itens.map((t, i) => `Item ${i + 1}: ${t}`).join('\n')
   )
 }
 
@@ -6248,6 +6356,20 @@ async function perguntarProduto(chatId: string, pergunta: string, replyTo?: stri
 // Asked on 13/12: right after the product, the deadline — with a date that
 // cannot be made, the customer gets the attendant at once.
 const PRAZO_NA_CONVERSA = /\bhoje\b|amanh|depois de amanh|semana que vem|urgente|\bdia \d|\d{1,2}\/\d{1,2}|prazo/i
+// 14/12 22h07: a "Prazo normal" from the test an hour earlier skipped the
+// deadline question. Only what was said since this conversation began counts:
+// the last greeting with buttons, the last closed order, or 6 hours ago.
+function inicioDaConversa(chatId: string, seq: number): number {
+  let ini = Math.max(Date.now() - NOVA_CONVERSA_GAP_MS, recentlyClosed.get(chatId) ?? 0)
+  for (let i = log.length - 1; i >= 0; i--) {
+    const e = log[i]
+    if (e.chatId === chatId && e.direction === 'out' && (e.seq ?? 0) < seq && /Em que posso te ajudar/.test(e.text)) {
+      ini = Math.max(ini, e.timestamp)
+      break
+    }
+  }
+  return ini
+}
 async function perguntarPrazo(chatId: string): Promise<void> {
   await sendAiOptions(chatId, {
     pergunta: 'Pra quando você precisa?',
@@ -6258,6 +6380,102 @@ async function perguntarPrazo(chatId: string): Promise<void> {
       { titulo: 'Outra data', valor: 'Tenho uma data, vou te dizer o dia', descricao: 'Vou dizer o dia' },
     ],
   })
+}
+
+// --- Desconto no Pix com lógica de venda (14/12) ---
+// Asked by the owner: no discount unless the customer asks (or says they will
+// think about it). Then "vou conferir", 4%; if they push, 5%; if they push
+// again, the attendant. All from here, no model call.
+const negociacaoPix = new Map<string, { nivel: 1 | 2 | 3; total: number; at: number; aceito?: number }>()
+const PEDIU_DESCONTO = /desconto|abatiment|abaix|fa(z|zer|ria) (um |por )?menos|melhor (pre[cç]o|valor)|mais barat|t[aá] (caro|salgado|alto)|muito caro|consegue melhorar|d[aá] (pra|para) melhorar|chorinho|melhora (o |esse )?(pre[cç]o|valor)/i
+const VOU_PENSAR = /vou pensar|vou ver( e te|,? depois)|depois te (falo|aviso|retorno|chamo)|vou analisar/i
+const ACEITE_PIX = /^(sim|ok|okay|pode|fechado|fecha|fechar|beleza|blz|aceito|me atende|atende|bora|show|perfeito|combinado|t[aá] [oó]timo|[oó]timo)\b/i
+const INSISTE_PIX = /n[aã]o|caro|alto|salgado|melhor|consegue|desconto|abaix|mais (um|uma)/i
+const pausa = (ms: number) => new Promise((r) => setTimeout(r, ms))
+function arredondar(n: number): number {
+  return Math.round(n * 100) / 100
+}
+// The last summary with a total sent in this conversation, after which no
+// order closed.
+function resumoDaConversa(chatId: string, seq: number): { total: number; at: number } | undefined {
+  const ini = inicioDaConversa(chatId, seq)
+  for (let i = log.length - 1; i >= 0; i--) {
+    const e = log[i]
+    if (e.chatId !== chatId || e.direction !== 'out' || (e.seq ?? 0) >= seq || e.timestamp < ini) continue
+    const m = e.text.match(/total:?\s*\*?\s*R\$\s*([\d.]+,\d{2})/i)
+    if (!m) continue
+    if ((recentlyClosed.get(chatId) ?? 0) > e.timestamp) return undefined
+    const total = toNumber(m[1])
+    return Number.isFinite(total) && total > 0 ? { total, at: e.timestamp } : undefined
+  }
+  return undefined
+}
+async function oferecerDescontoPix(chatId: string, nivel: 1 | 2, total: number, replyTo?: string): Promise<void> {
+  const pct = nivel === 1 ? 4 : 5
+  const valor = arredondar(total * (1 - pct / 100))
+  await sendText(chatId, nivel === 1 ? 'Vou conferir pra você 🙂' : 'Deixa eu ver mais uma vez aqui… 🙂', replyTo)
+  await pausa(3500)
+  const texto =
+    nivel === 1
+      ? `Consegui *4% de desconto* no Pix pra você: o total fica *${brl(valor)}*. Te atende?`
+      : `Consegui chegar em *5%* no Pix: o total fica *${brl(valor)}*. Esse é o melhor valor que eu consigo. Fechamos?`
+  const r = await sendButtons(chatId, texto, [
+    { id: 'wiz|pix|ok', title: nivel === 1 ? 'Sim, me atende' : 'Sim, fechar' },
+    { id: 'wiz|pix|mais', title: nivel === 1 ? 'Consegue melhorar?' : 'Ainda está alto' },
+  ])
+  if (!r.ok) await sendText(chatId, texto)
+  console.log(`pix: desconto de ${pct}% oferecido sobre ${brl(total)} (chatId=${chatId})`)
+}
+async function aceitarDescontoPix(chatId: string, replyTo?: string): Promise<boolean> {
+  const neg = negociacaoPix.get(chatId)
+  if (!neg || neg.nivel > 2 || neg.aceito) return false
+  const pct = neg.nivel === 1 ? 4 : 5
+  const valor = arredondar(neg.total * (1 - pct / 100))
+  neg.aceito = pct
+  pagamentoEscolhido.set(chatId, `pix com ${pct}% de desconto (total ${brl(valor)})`)
+  pendingOrder.set(chatId, { valor, at: Date.now() })
+  console.log(`pix: cliente aceitou ${pct}% — total ${brl(valor)} (chatId=${chatId})`)
+  const buttons = await offersOrderButtons(chatId, `Combinado: ${brl(valor)} no Pix, com ${pct}% de desconto. Posso fechar o pedido? 🙂`)
+  if (!buttons.ok) await sendText(chatId, `Combinado: ${brl(valor)} no Pix, com ${pct}% de desconto. Posso fechar o pedido? É só me confirmar. 🙂`, replyTo)
+  return true
+}
+async function insistiuDescontoPix(chatId: string, replyTo?: string, pushName?: string): Promise<boolean> {
+  const neg = negociacaoPix.get(chatId)
+  if (!neg || neg.aceito || neg.nivel > 2) return false
+  neg.at = Date.now()
+  if (neg.nivel === 1) {
+    neg.nivel = 2
+    await oferecerDescontoPix(chatId, 2, neg.total, replyTo)
+    return true
+  }
+  neg.nivel = 3
+  console.log(`pix: cliente quer mais que 5% — atendente (chatId=${chatId})`)
+  const quando = horarioDeAtendimento() ? '' : ` ${emRecesso() ? 'Estamos em férias coletivas, e ele' : 'Agora estamos fora do horário, e ele'} responde ${proximaAbertura()}.`
+  const foi = await enviarBotaoAtendente(chatId, `Entendi! Pra ver uma condição diferente dessa, o nosso atendente pode te ajudar. Toque no botão abaixo pra falar com ele no WhatsApp.${quando} 🙂`, replyTo)
+  if (!foi) await sendText(chatId, `Entendi! Já avisei o nosso atendente pra ver uma condição diferente dessa pra você.${quando} 🙂`, replyTo)
+  void avisarEquipe(chatId, pushName, `💬 Cliente pediu desconto maior que 5% no Pix (total do pedido ${brl(neg.total)})`)
+  return true
+}
+async function negociarPix(chatId: string, userText: string, seq: number, replyTo?: string, pushName?: string): Promise<boolean> {
+  const t = userText.trim()
+  if (!t || t.length > 160 || t.startsWith('[')) return false
+  let neg = negociacaoPix.get(chatId)
+  if (neg && Date.now() - neg.at > 2 * 60 * 60 * 1000) {
+    negociacaoPix.delete(chatId)
+    neg = undefined
+  }
+  if (neg && !neg.aceito && neg.nivel <= 2 && t.length <= 60) {
+    if (ACEITE_PIX.test(t) && !INSISTE_PIX.test(t)) return aceitarDescontoPix(chatId, replyTo)
+    if (INSISTE_PIX.test(t)) return insistiuDescontoPix(chatId, replyTo, pushName)
+    return false
+  }
+  if (neg) return false
+  if (!PEDIU_DESCONTO.test(t) && !VOU_PENSAR.test(t)) return false
+  const resumo = resumoDaConversa(chatId, seq)
+  if (!resumo || fechouAgora(chatId)) return false
+  negociacaoPix.set(chatId, { nivel: 1, total: resumo.total, at: Date.now() })
+  await oferecerDescontoPix(chatId, 1, resumo.total, replyTo)
+  return true
 }
 
 async function handleWithAI(chatId: string, wamid: string, userText: string, seq: number, pushName?: string): Promise<void> {
@@ -6284,9 +6502,22 @@ async function handleWithAIInterno(
     turnosSessao.set(chatId, { n: 0, at: Date.now() })
     console.log(`ai: item novo — abertura de novo com ${AI_MODEL_INICIO || AI_MODEL} (chatId=${chatId})`)
   }
+  if (await negociarPix(chatId, userText, seq, wamid, pushName)) return
   {
     const m = userText.trim().match(ESCOLHA_PAGAMENTO)
     if (m) pagamentoEscolhido.set(chatId, m[3].toLowerCase())
+    // 14/12: the summary already went out; with the payment picked, the close
+    // buttons come next, with no model call and no summary sent again (22h07:
+    // the repeated summary came out R$ 10,00 off).
+    const resumo = m ? resumoDaConversa(chatId, seq) : undefined
+    const ultima = ultimaSaidaAntes(chatId, seq)
+    if (resumo && ultima && /pagar|pagamento/i.test(ultima.text) && !fechouAgora(chatId)) {
+      pendingOrder.set(chatId, { valor: resumo.total, at: Date.now() })
+      console.log(`ai: pagamento "${m![3]}" escolhido depois do resumo — botões de fechamento sem chamar a IA (chatId=${chatId})`)
+      const buttons = await offersOrderButtons(chatId, 'Posso fechar o pedido? 🙂')
+      if (!buttons.ok) await sendText(chatId, 'Posso fechar o pedido? É só me confirmar. 🙂')
+      return
+    }
   }
   if (aprovouPorTexto(chatId, userText, seq)) {
     console.log(`ai: "${userText.trim().slice(0, 30)}" depois do orçamento tratado como "Fechar pedido" (chatId=${chatId})`)
@@ -6369,7 +6600,7 @@ async function handleWithAIInterno(
   if (
     CARROSSEL_ABERTURA.some((f) => f.opcoes.some((o) => o.produto === userText.trim())) &&
     !itensDoPedidoContext(chatId) &&
-    !log.some((e) => e.chatId === chatId && e.direction === 'in' && (e.seq ?? 0) < seq && Date.now() - e.timestamp < NOVA_CONVERSA_GAP_MS && PRAZO_NA_CONVERSA.test(e.text))
+    !log.some((e) => e.chatId === chatId && e.direction === 'in' && (e.seq ?? 0) < seq && e.timestamp >= inicioDaConversa(chatId, seq) && PRAZO_NA_CONVERSA.test(e.text))
   ) {
     console.log(`ai: modelo escolhido no carrossel — pergunta de prazo sem chamar a IA (chatId=${chatId})`)
     await perguntarPrazo(chatId)
@@ -6401,9 +6632,29 @@ async function handleWithAIInterno(
     return
   }
   {
+    const tri = respostaDeTriagem(userText)
+    if (tri && tri.opcoes.length >= 2) {
+      console.log(`ai: resposta da pergunta de filtro — carrossel com ${tri.opcoes.length} modelos sem chamar a IA (chatId=${chatId})`)
+      turnosSessao.set(chatId, { n: AI_TURNOS_INICIO, at: Date.now() })
+      await sendAiOptions(chatId, { pergunta: tri.pergunta, opcoes: tri.opcoes.map((o) => ({ titulo: o.titulo, descricao: o.descricao, valor: o.produto, produto: o.produto })) })
+      return
+    }
+  }
+  {
     const abertura = carrosselDeAbertura(userText)
     const itemNovo = novoItemRecente(chatId)
-    if (abertura && (buildHistory(chatId, seq).length <= 2 || itemNovo) && !anuncioContext(chatId) && !temMidiaPendente(chatId)) {
+    const inicioDeItem = (buildHistory(chatId, seq).length <= 2 || itemNovo) && !anuncioContext(chatId) && !temMidiaPendente(chatId)
+    if (inicioDeItem && (abertura?.triagem || triagemAdesivo(userText))) {
+      novoItemEm.delete(chatId)
+      const pergunta = abertura?.triagem?.pergunta ?? TRIAGEM_ADESIVO.pergunta
+      const opcoes = abertura?.triagem
+        ? abertura.triagem.grupos.map((g) => ({ titulo: g.titulo, descricao: g.descricao, valor: g.valor }))
+        : TRIAGEM_ADESIVO.opcoes
+      console.log(`ai: pergunta de filtro antes do carrossel sem chamar a IA — "${pergunta}" (chatId=${chatId})`)
+      await sendAiOptions(chatId, { pergunta: apresentar ? `${fraseApresentacao(nomeCliente)}\n\n${pergunta}` : pergunta, opcoes })
+      return
+    }
+    if (abertura && inicioDeItem) {
       novoItemEm.delete(chatId)
       console.log(`ai: carrossel de abertura sem chamar a IA — "${abertura.pergunta}" (chatId=${chatId})`)
       // A próxima resposta já vai no modelo principal (Haiku): a abertura,
@@ -6475,6 +6726,10 @@ async function handleWithAIInterno(
     }
     const recesso = avisoRecesso()
     if (recesso) extras.push({ type: 'text', text: recesso })
+    {
+      const neg = negociacaoPix.get(chatId)
+      if (neg?.aceito) extras.push({ type: 'text', text: `Desconto no Pix já combinado nesta conversa: ${neg.aceito}% sobre o total. Item novo entra com o mesmo desconto.` })
+    }
     if (apresentar) extras.push({ type: 'text', text: 'Você acabou de se apresentar ao cliente: não se apresente nem cumprimente de novo.' })
     if (irritado) {
       extras.push({
