@@ -6485,12 +6485,14 @@ const CARROSSEL_ABERTURA: Array<{
 // only the models that fit.
 const TRIAGEM_ADESIVO = {
   re: /adesivo|sticker/i,
-  ja: /papel|vinil|transparent|metaliz|hologr|vitrine|piso|parede|jatead|blockout|perfurad|lacre|r[oó]tulo|etiqueta|redond|quadrad|cartela|folha|dtf|carro/i,
+  ja: /papel|vinil|transparent|metaliz|hologr|recort|hotstamp|dourad|vitrine|piso|parede|jatead|blockout|perfurad|lacre|r[oó]tulo|etiqueta|redond|quadrad|cartela|folha|dtf|carro/i,
   pergunta: 'Pra que você vai usar o adesivo?',
   opcoes: [
     { titulo: 'Embalagem/produto', descricao: 'Lugar seco, sem contato com água', valor: 'Vou usar o adesivo em embalagem ou produto, em lugar seco' },
     { titulo: 'Vai molhar', descricao: 'Geladeira, garrafa, área externa', valor: 'O adesivo vai ter contato com água ou umidade' },
-    { titulo: 'Algo que se destaque', descricao: 'Metalizado, holográfico', valor: 'Quero um adesivo que se destaque, com brilho ou efeito' },
+    { titulo: 'Algo que se destaque', descricao: 'Metalizado, transparente, dourado', valor: 'Quero um adesivo que se destaque, com brilho ou efeito' },
+    { titulo: 'Recortado, sem fundo', descricao: 'Só a arte em vinil, recortada', valor: 'Quero adesivo recortado em vinil, sem fundo (Adesivo Metro Quadrado - Plotter de Recorte)' },
+    { titulo: 'Copo, garrafa (DTF)', descricao: 'DTF UV pra objeto, ou DTF pra roupa', valor: 'Quero adesivo DTF (DTF UV pra copo, garrafa e objeto, ou DTF Têxtil pra roupa)' },
     { titulo: 'Vitrine ou vidro', valor: 'O adesivo é pra vitrine ou vidro' },
     { titulo: 'Parede ou chão', valor: 'O adesivo é pra parede ou chão' },
     { titulo: 'Carro ou área grande', valor: 'O adesivo é pra carro ou área grande' },
@@ -6515,8 +6517,19 @@ const MATERIAIS_FOLHA: Record<string, { titulo: string; descricao: string }> = {
 const MATERIAIS_POR_USO: Record<string, string[]> = {
   [TRIAGEM_ADESIVO.opcoes[0].valor]: ['pb', 'pf', 'co'],
   [TRIAGEM_ADESIVO.opcoes[1].valor]: ['vb', 'vf', 'vt'],
-  [TRIAGEM_ADESIVO.opcoes[2].valor]: ['vm', 'vt', 'vb'],
-  [TRIAGEM_ADESIVO.opcoes[6].valor]: ['pb', 'pf', 'co', 'vb', 'vf', 'vt', 'vm'],
+  [TRIAGEM_ADESIVO.opcoes[8].valor]: ['pb', 'pf', 'co', 'vb', 'vf', 'vt', 'vm'],
+}
+// 14/12: nem todo adesivo é a folha. "Algo que se destaque" mostra os
+// produtos próprios em carrossel (metalizado e transparente com tinta branca,
+// hotstamping); recorte e DTF seguem pra IA com o produto já nomeado.
+const ADESIVO_DESTAQUE = {
+  valor: TRIAGEM_ADESIVO.opcoes[2].valor,
+  pergunta: 'Esses são os adesivos que mais chamam atenção. Qual combina com você?',
+  opcoes: [
+    { titulo: 'Metalizado', descricao: 'Vinil prata com tinta branca, corte no formato', produto: 'Adesivo Metalizado com Tinta Branca' },
+    { titulo: 'Transparente', descricao: 'Sem fundo, com tinta branca, corte no formato', produto: 'Adesivo Transparente com Tinta Branca' },
+    { titulo: 'Dourado ou prateado', descricao: 'Transparente com hotstamping ouro ou prata', produto: 'Adesivo Transparente com Hotstamping' },
+  ],
 }
 function materiaisDaFolha(texto: string): Array<{ titulo: string; descricao: string; valor: string }> | undefined {
   const chaves = MATERIAIS_POR_USO[texto.trim()]
@@ -6984,6 +6997,12 @@ async function handleWithAIInterno(
       await sendAiOptions(chatId, { pergunta: tri.pergunta, opcoes: tri.opcoes.map((o) => ({ titulo: o.titulo, descricao: o.descricao, valor: o.produto, produto: o.produto })) })
       return
     }
+  }
+  if (userText.trim() === ADESIVO_DESTAQUE.valor) {
+    console.log(`ai: adesivo que se destaca — carrossel com ${ADESIVO_DESTAQUE.opcoes.length} produtos sem chamar a IA (chatId=${chatId})`)
+    turnosSessao.set(chatId, { n: AI_TURNOS_INICIO, at: Date.now() })
+    await sendAiOptions(chatId, { pergunta: ADESIVO_DESTAQUE.pergunta, opcoes: ADESIVO_DESTAQUE.opcoes.map((o) => ({ titulo: o.titulo, descricao: o.descricao, valor: o.produto, produto: o.produto })) })
+    return
   }
   {
     const materiais = materiaisDaFolha(userText)
@@ -8980,6 +8999,34 @@ function shutdown(signal: string): void {
 process.on('SIGTERM', () => shutdown('SIGTERM'))
 process.on('SIGINT', () => shutdown('SIGINT'))
 
+// 14/12: does the store's API, with the same token as the catalog, answer
+// for orders? Logs only the HTTP status and the field names of one record —
+// never a customer's data — so the order-status lookup can be planned.
+async function sondarApiPedidos(): Promise<void> {
+  const base = process.env.QUICK_API_URL
+  if (!base || !process.env.QUICK_API_TOKEN) return
+  const raiz = base.replace(/\/produtos.*$/, '')
+  for (const caminho of ['/pedidos', '/pedido', '/ordens']) {
+    try {
+      const res = await fetch(`${raiz}${caminho}?pagina=1`, {
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${process.env.QUICK_API_TOKEN}` },
+        signal: AbortSignal.timeout(API_TIMEOUT_MS),
+      })
+      let campos = ''
+      try {
+        const data = (await res.json()) as { registros?: unknown; error?: unknown }
+        const r = Array.isArray(data.registros) ? data.registros[0] : undefined
+        campos = r && typeof r === 'object' ? `campos: ${Object.keys(r as object).join(',').slice(0, 600)}` : typeof data.error === 'string' ? `erro: ${data.error.slice(0, 120)}` : `chaves: ${Object.keys(data ?? {}).join(',')}`
+      } catch {
+        campos = 'resposta não é JSON'
+      }
+      console.log(`pedidos-api: ${caminho} → HTTP ${res.status} — ${campos}`)
+    } catch (err) {
+      console.log(`pedidos-api: ${caminho} → falhou: ${(err as Error).message}`)
+    }
+  }
+}
+
 serve({ fetch: app.fetch, port: PORT }, (info) => {
   console.log(`whatsapp relay listening on :${info.port}`)
   if (EQUIPE_WHATSAPP && WABA_ID) void statusModeloAviso(WABA_ID)
@@ -8989,5 +9036,6 @@ serve({ fetch: app.fetch, port: PORT }, (info) => {
   // lands, and keeps answering if it never does.
   void refreshCatalogFromApi()
   setInterval(() => void refreshCatalogFromApi(), CATALOG_REFRESH_MS)
+  void sondarApiPedidos()
   setInterval(() => void verificarRetomadas().catch((err) => console.error('retomada:', err)), 10 * 60 * 1000)
 })
