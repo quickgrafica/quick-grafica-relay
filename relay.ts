@@ -4524,6 +4524,56 @@ const MODELO_AVISO_V2: ModeloAviso = {
   exemplo: ['Pedido fechado ✅', 'Maria Silva', '(31) 99999-0000', '1000 cartões de visita · R$ 198,00', 'Pix', 'criação de arte', 'https://wa.me/5531999990000'],
 }
 
+// 14/12 (pedido do dono): aviso de cadastro organizado, uma linha por dado,
+// com a temperatura do cliente. Etiqueta do WhatsApp Business não dá para pôr
+// pela API, então a temperatura vai no próprio aviso. Até a Meta aprovar este
+// modelo, o aviso de cadastro sai pelo modelo antigo, já com a temperatura.
+const MODELO_AVISO_CADASTRO: ModeloAviso = {
+  nome: env('EQUIPE_MODELO_CADASTRO') || 'aviso_cadastro',
+  texto:
+    'Ficha de cadastro recebida 📋\n\n' +
+    'Temperatura: {{1}}\n\n' +
+    '👤 Nome: {{2}}\n🏢 Empresa: {{3}}\n🪪 CPF/CNPJ: {{4}}\n📞 Telefone: {{5}}\n✉️ E-mail: {{6}}\n📍 Endereço: {{7}}\n\n' +
+    '🧾 O que o cliente quer: {{8}}\n📝 Observações: {{9}}\n\n' +
+    'Responder ao cliente: {{10}}\n\n' +
+    'Aviso automático da Sophia para a equipe da Quick Gráfica.',
+  exemplo: [
+    '🔥 Quente: fechou o pedido',
+    'Maria Silva',
+    'Silva Doces',
+    '12345678900',
+    '(31) 99999-0000',
+    'maria@exemplo.com',
+    'Rua das Flores, 100, Centro, Belo Horizonte, CEP 30100000',
+    '1000 cartões de visita · R$ 198,00',
+    'Retira na loja',
+    'https://wa.me/5531999990000',
+  ],
+}
+// Último pedido fechado de cada conversa: o cadastro chega depois do fechamento,
+// quando o orçamento em aberto já foi apagado.
+const ultimoPedidoFechado = new Map<string, { texto: string; at: number }>()
+// "Super urgente": quer fechar e precisa de um dia para o outro (pedido do dono).
+const PRAZO_SUPER_URGENTE =
+  /urgente|\bhoje\b|amanh[aã]|pra ontem|para ontem|um dia (pro|para o|pra o) outro|o quanto antes|com pressa|correria/i
+function temperaturaDoCliente(chatId: string): string {
+  const desde = Date.now() - NOVA_CONVERSA_GAP_MS
+  const fechou = (recentlyClosed.get(chatId) ?? 0) >= desde
+  const orcou = pendingOrder.has(chatId)
+  const urgente = log.some(
+    (e) =>
+      e.chatId === chatId &&
+      e.direction === 'in' &&
+      e.timestamp >= desde &&
+      !/^\[(atrasada|repetida)\]/.test(e.text) &&
+      PRAZO_SUPER_URGENTE.test(e.text),
+  )
+  if ((fechou || orcou) && urgente) return '🚨 Super urgente: quer fechar e precisa pra já, responda rápido'
+  if (fechou) return '🔥 Quente: fechou o pedido'
+  if (orcou) return '🌤 Morno: pediu orçamento e ainda não fechou'
+  return '❄️ Frio: mandou o cadastro sem orçamento na conversa'
+}
+
 // 14/12: avisos ao cliente quando o pedido muda no site. O usuário aprovou
 // criar só estes dois por enquanto (retirada e entrega); o de feedback fica
 // para depois. Criados como UTILITY na conta; nada vai para cliente enquanto
@@ -4763,8 +4813,12 @@ async function receberFicha(chatId: string, responseJson: string | undefined, re
   saveClientes()
   console.log(`ficha: recebida — ${fichaCompleta(ficha) ? 'completa' : 'incompleta'} (chatId=${chatId})`)
   await sendText(chatId, 'Recebi sua ficha, obrigada! 🙂 Seu cadastro já está com a nossa equipe.', replyTo)
+  const temperatura = temperaturaDoCliente(chatId)
+  console.log(`ficha: temperatura — ${temperatura.split(':')[0]} (chatId=${chatId})`)
+  if (await avisarCadastro(chatId, ficha, temperatura)) return
   const partes = [
     `📋 FICHA DE CADASTRO: ${ficha.nome}`,
+    temperatura,
     ficha.empresa ? `empresa ${ficha.empresa}` : '',
     `CPF/CNPJ ${ficha.documento}`,
     `tel ${ficha.telefone}`,
@@ -4773,6 +4827,56 @@ async function receberFicha(chatId: string, responseJson: string | undefined, re
     ficha.observacoes ? `obs: ${ficha.observacoes}` : '',
   ].filter(Boolean)
   void avisarEquipe(chatId, pushName, partes.join(' · '), 'cadastro')
+}
+
+// Sends the registration notice through its own template, a line per field.
+// Returns false while the template is not approved, so the caller falls back
+// to the old one-line notice.
+async function avisarCadastro(chatId: string, ficha: NonNullable<ReturnType<typeof lerFicha>>, temperatura: string): Promise<boolean> {
+  if (!EQUIPE_WHATSAPP) return true
+  const { to, phoneId } = splitChat(chatId)
+  const waba = wabaPorNumero.get(phoneId) || WABA_ID
+  const st = await statusModeloAviso(waba, false, MODELO_AVISO_CADASTRO)
+  if (st.status !== 'APPROVED') {
+    console.log(`aviso-cadastro: modelo "${MODELO_AVISO_CADASTRO.nome}" ainda não aprovado (${st.status}) — vai pelo aviso antigo`)
+    return false
+  }
+  const fechado = ultimoPedidoFechado.get(chatId)
+  const aberto = pendingOrder.get(chatId)
+  const quer =
+    fechado && Date.now() - fechado.at < NOVA_CONVERSA_GAP_MS
+      ? `Pedido fechado: ${fechado.texto}`
+      : aberto
+        ? `Orçamento: ${aberto.produto ?? 'orçamento'} · ${brl(aberto.valor)}`
+        : 'sem orçamento na conversa'
+  const valores = [
+    temperatura,
+    ficha.nome,
+    ficha.empresa || '-',
+    ficha.documento,
+    ficha.telefone,
+    ficha.email,
+    `${ficha.endereco}, CEP ${ficha.cep}`,
+    quer,
+    ficha.observacoes || '-',
+    `https://wa.me/${to}`,
+  ].map(paramModelo)
+  const r = await waApi('/messages', {
+    messaging_product: 'whatsapp',
+    to: chatKey(EQUIPE_WHATSAPP, phoneId),
+    type: 'template',
+    template: {
+      name: MODELO_AVISO_CADASTRO.nome,
+      language: { code: 'pt_BR' },
+      components: [{ type: 'body', parameters: valores.map((text) => ({ type: 'text', text })) }],
+    },
+  })
+  if (r.ok) {
+    console.log(`aviso-cadastro: avisado ${EQUIPE_WHATSAPP} sobre ${chatId}`)
+    return true
+  }
+  console.error('aviso-cadastro: modelo recusado, indo pelo aviso antigo:', JSON.stringify(r.data).slice(0, 300))
+  return false
 }
 
 // --- Ficha da arte (14/12) ---
@@ -5261,6 +5365,7 @@ async function handleWizardTap(chatId: string, id: string, replyTo?: string, pus
       pagamentoEscolhido.delete(chatId)
       if (pgto) pend.unshift(`pagamento: ${pgto}`)
       const resumoPedido = (pedido ? `✅ PEDIDO FECHADO: ${pedido.produto ?? 'orçamento'} · ${brl(pedido.valor)}` : '✅ PEDIDO FECHADO (valor na conversa)') + (pend.length ? ` | pendente: ${pend.join('; ')}` : '')
+      if (pedido) ultimoPedidoFechado.set(chatId, { texto: `${pedido.produto ?? 'orçamento'} · ${brl(pedido.valor)}`, at: Date.now() })
       void avisarEquipe(chatId, pushName, resumoPedido, 'pedido-fechado')
       const seq = logMessage({ direction: 'in', chatId, text: '⭐ Cliente tocou em "Fechar pedido"', timestamp: ts })
       await handleWithAI(
@@ -10134,6 +10239,9 @@ async function checarLigacaoMeta(): Promise<void> {
     }
     for (const waba of wabas) {
       if (FICHA_ARTE_ATIVA) await garantirFichaArte(waba)
+      void statusModeloAviso(waba, false, MODELO_AVISO_CADASTRO).then((r) =>
+        console.log(`aviso-cadastro: modelo "${MODELO_AVISO_CADASTRO.nome}" na conta ${waba} — ${r.status}${r.motivo ? ` (${r.motivo})` : ''}`),
+      )
       const r = await wabaSubscribedApps(waba, 'GET')
       const apps: any[] = (r.data as any)?.data ?? []
       const ids = apps.map((a) => String(a?.whatsapp_business_api_data?.id ?? a?.id ?? ''))
