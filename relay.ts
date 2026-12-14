@@ -9002,25 +9002,79 @@ process.on('SIGINT', () => shutdown('SIGINT'))
 // 14/12: does the store's API, with the same token as the catalog, answer
 // for orders? Logs only the HTTP status and the field names of one record —
 // never a customer's data — so the order-status lookup can be planned.
+// Teste de estrutura da API de pedidos: registra só nomes de campos e os
+// valores de campos de situação/etapa/frete (curtos), nunca dados de cliente.
+const SONDA_PROIBIDO = /nome|cpf|cnpj|email|e_mail|telefone|fone|celular|whats|endereco|cep|rua|bairro|cidade|obs|cliente|rastreio|documento|usuario|nf|chave/i
+const SONDA_SITUACAO = /status|situa|etapa|fase|andamento|produc|tipo|balcao|origem|entreg|retir|pronto|finaliz|cancel/i
+function sondaChaves(o: unknown): string {
+  if (!o || typeof o !== 'object') return typeof o
+  if (Array.isArray(o)) return `lista(${o.length})` + (o.length ? `[${sondaChaves(o[0])}]` : '')
+  return Object.entries(o as Record<string, unknown>)
+    .map(([k, v]) => (v && typeof v === 'object' && !Array.isArray(v) ? `${k}{${Object.keys(v as object).join(',')}}` : Array.isArray(v) ? `${k}[${v.length}]` : k))
+    .join(',')
+}
+function sondaValores(regs: unknown[], acc: Map<string, Set<string>>, prefixo = ''): void {
+  for (const r of regs) {
+    if (!r || typeof r !== 'object' || Array.isArray(r)) continue
+    for (const [k, v] of Object.entries(r as Record<string, unknown>)) {
+      const nome = prefixo + k
+      if (SONDA_PROIBIDO.test(k)) continue
+      if (Array.isArray(v) && /itens|produtos|etapas|historico|status/i.test(k)) { sondaValores(v, acc, nome + '.'); continue }
+      if (v && typeof v === 'object') { if (SONDA_SITUACAO.test(k)) sondaValores([v], acc, nome + '.'); continue }
+      if (!SONDA_SITUACAO.test(k)) continue
+      const txt = String(v)
+      if (txt.length > 40) continue
+      const set = acc.get(nome) ?? new Set<string>()
+      if (set.size < 15) set.add(txt)
+      acc.set(nome, set)
+    }
+  }
+}
+async function sondaGet(raiz: string, caminho: string): Promise<{ status: number; data: unknown }> {
+  const res = await fetch(`${raiz}${caminho}`, {
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${process.env.QUICK_API_TOKEN}` },
+    signal: AbortSignal.timeout(API_TIMEOUT_MS),
+  })
+  let data: unknown = null
+  try { data = await res.json() } catch { data = 'nao-json' }
+  return { status: res.status, data }
+}
 async function sondarApiPedidos(): Promise<void> {
   const base = process.env.QUICK_API_URL
   if (!base || !process.env.QUICK_API_TOKEN) return
   const raiz = base.replace(/\/produtos.*$/, '')
-  for (const caminho of ['/pedidos', '/pedido', '/ordens']) {
+  try {
+    const lista = await sondaGet(raiz, '/pedidos?pagina=1')
+    const d = (lista.data ?? {}) as { registros?: unknown[]; paginacao?: unknown }
+    const regs = Array.isArray(d.registros) ? d.registros : []
+    console.log(`pedidos-api: lista HTTP ${lista.status}, ${regs.length} pedidos, paginacao{${d.paginacao && typeof d.paginacao === 'object' ? Object.keys(d.paginacao).join(',') : ''}}`)
+    const r0 = regs[0] as Record<string, unknown> | undefined
+    if (r0) {
+      console.log(`pedidos-api: itens[0] → ${sondaChaves(Array.isArray(r0.itens) ? r0.itens[0] : r0.itens)}`.slice(0, 900))
+      console.log(`pedidos-api: pagamentos[0] → ${sondaChaves(Array.isArray(r0.pagamentos) ? r0.pagamentos[0] : r0.pagamentos)}`.slice(0, 600))
+      console.log(`pedidos-api: cliente → ${sondaChaves(r0.cliente)}`.slice(0, 400))
+    }
+    const acc = new Map<string, Set<string>>()
+    sondaValores(regs, acc)
+    for (const [k, set] of acc) console.log(`pedidos-api: valores de ${k} → ${[...set].join(' | ')}`.slice(0, 600))
+    if (r0 && (typeof r0.id === 'number' || typeof r0.id === 'string')) {
+      const det = await sondaGet(raiz, `/pedidos/${encodeURIComponent(String(r0.id))}`)
+      const dd = det.data as Record<string, unknown> | null
+      const reg = dd && typeof dd === 'object' && 'registros' in dd ? (Array.isArray(dd.registros) ? dd.registros[0] : dd.registros) : dd
+      console.log(`pedidos-api: detalhe HTTP ${det.status} → ${sondaChaves(reg)}`.slice(0, 900))
+      const accD = new Map<string, Set<string>>()
+      if (reg && typeof reg === 'object') sondaValores([reg], accD)
+      for (const [k, set] of accD) if (!acc.has(k)) console.log(`pedidos-api: detalhe, valores de ${k} → ${[...set].join(' | ')}`.slice(0, 600))
+    }
+  } catch (err) {
+    console.log(`pedidos-api: lista falhou: ${(err as Error).message}`)
+  }
+  for (const caminho of ['/pedidos/status', '/status-pedidos', '/situacoes', '/pedidos-status', '/ordens-servico', '/os']) {
     try {
-      const res = await fetch(`${raiz}${caminho}?pagina=1`, {
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${process.env.QUICK_API_TOKEN}` },
-        signal: AbortSignal.timeout(API_TIMEOUT_MS),
-      })
-      let campos = ''
-      try {
-        const data = (await res.json()) as { registros?: unknown; error?: unknown }
-        const r = Array.isArray(data.registros) ? data.registros[0] : undefined
-        campos = r && typeof r === 'object' ? `campos: ${Object.keys(r as object).join(',').slice(0, 600)}` : typeof data.error === 'string' ? `erro: ${data.error.slice(0, 120)}` : `chaves: ${Object.keys(data ?? {}).join(',')}`
-      } catch {
-        campos = 'resposta não é JSON'
-      }
-      console.log(`pedidos-api: ${caminho} → HTTP ${res.status} — ${campos}`)
+      const r = await sondaGet(raiz, `${caminho}?pagina=1`)
+      const dd = r.data as Record<string, unknown> | null
+      const reg = dd && typeof dd === 'object' && Array.isArray(dd.registros) ? dd.registros[0] : dd
+      console.log(`pedidos-api: ${caminho} → HTTP ${r.status} ${r.status === 200 ? sondaChaves(reg) : ''}`.slice(0, 400))
     } catch (err) {
       console.log(`pedidos-api: ${caminho} → falhou: ${(err as Error).message}`)
     }
