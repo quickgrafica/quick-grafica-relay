@@ -9415,10 +9415,19 @@ async function checarLigacaoMeta(): Promise<void> {
       const r = await wabaSubscribedApps(waba, 'GET')
       const apps: any[] = (r.data as any)?.data ?? []
       const ids = apps.map((a) => String(a?.whatsapp_business_api_data?.id ?? a?.id ?? ''))
-      const nomes = apps.map((a) => String(a?.whatsapp_business_api_data?.name ?? a?.name ?? '?'))
+      const nomes = apps.map((a) => {
+        const nome = String(a?.whatsapp_business_api_data?.name ?? a?.name ?? '?')
+        const ov = a?.override_callback_uri ? ` → desvio para ${new URL(String(a.override_callback_uri)).host}` : ''
+        return nome + ov
+      })
       console.log(`meta: conta ${waba} · apps inscritos (${r.status}): ${nomes.join(', ') || 'nenhum'}`)
-      const tel = await graphGet(`${waba}/phone_numbers?fields=id,status`)
-      const nums = (tel.data?.data ?? []).map((n: any) => `${n.id}${n.id === PHONE_NUMBER_ID ? ' (principal)' : ''} ${n.status ?? ''}`)
+      const tel = await graphGet(`${waba}/phone_numbers?fields=id,status,webhook_configuration`)
+      const nums = (tel.data?.data ?? []).map((n: any) => {
+        const wc = n.webhook_configuration ?? {}
+        const destino = (u?: string) => { try { return u ? new URL(u).host : '' } catch { return '?' } }
+        const hooks = Object.entries(wc).map(([k, v]) => `${k}=${destino(String(v))}`).join(' ')
+        return `${n.id}${n.id === PHONE_NUMBER_ID ? ' (principal)' : ''} ${n.status ?? ''}${hooks ? ` [webhook ${hooks}]` : ''}`
+      })
       console.log(`meta: conta ${waba} · números: ${nums.join(' · ') || `nenhum (${tel.status})`}`)
       if (r.status === 200 && appId && !ids.includes(appId)) {
         const sub = await wabaSubscribedApps(waba, 'POST')
