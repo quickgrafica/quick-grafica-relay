@@ -2793,12 +2793,17 @@ const AI_TOOLS: Anthropic.Messages.Tool[] = [
             type: 'object',
             properties: {
               titulo: { type: 'string', description: 'Até 20 caracteres, o essencial primeiro. Ex.: "10x15cm".' },
-              descricao: { type: 'string', description: 'Opcional, até 72 caracteres: uso ou benefício. Nunca preço ou acréscimo.' },
+              descricao: { type: 'string', description: 'Opcional, até 72 caracteres: uso ou benefício. Nunca preço ou acréscimo, exceto na lista de quantidade: ali vai o preço daquela linha igual ao site (ex.: "R$ 2,50 cada").' },
               valor: { type: 'string', description: 'A escolha por extenso, sem preço — volta pra você quando ele tocar.' },
               produto: { type: 'string', description: 'Só quando as opções são modelos/produtos diferentes: título exato da busca (vira carrossel com foto). Vazio nas demais perguntas.' },
             },
             required: ['titulo', 'valor'],
           },
+        },
+        foto_produto: {
+          type: 'string',
+          description:
+            'Título exato da busca do produto que ele já escolheu pelo nome (ex.: pediu "botton 44mm" → "Botton 44mm"): o sistema manda a foto só desse produto antes da pergunta, no lugar do carrossel. Vazio nas demais.',
         },
       },
       required: ['pergunta', 'opcoes'],
@@ -5156,6 +5161,36 @@ async function sendCarousel(
   return result
 }
 
+// The photo of the one product he already named, with its name as caption.
+async function enviarFotoProduto(chatId: string, titulo: string, replyTo?: string): Promise<boolean> {
+  try {
+    const url = await imagemDoProduto(titulo)
+    if (!url) {
+      console.log(`foto-produto: "${titulo}" sem foto no site — seguindo sem foto`)
+      return false
+    }
+    const body: Record<string, unknown> = {
+      messaging_product: 'whatsapp',
+      to: chatId,
+      type: 'image',
+      image: { link: url, caption: `*${titulo.slice(0, 120)}*` },
+    }
+    if (replyTo) body.context = { message_id: replyTo }
+    const result = await waApi('/messages', body)
+    if (!result.ok) {
+      console.error('foto-produto: envio falhou:', JSON.stringify(result.data).slice(0, 300))
+      return false
+    }
+    const wamid = (result.data as { messages?: Array<{ id: string }> }).messages?.[0]?.id
+    logMessage({ direction: 'out', chatId, text: `[foto] ${titulo}`, timestamp: Date.now(), wamid })
+    console.log(`foto-produto: foto de "${titulo}" enviada no lugar do carrossel (chatId=${chatId})`)
+    return true
+  } catch (err) {
+    console.error('foto-produto: erro:', err)
+    return false
+  }
+}
+
 // A WhatsApp list holds 10 rows. On 28/11 the canvas frame has more sizes than
 // that and the customer saw only some of them ("tem que passar mais
 // completo"). Up to 20 options now go as two lists of the same question; a tap
@@ -5242,7 +5277,16 @@ async function sendAiOptions(
   const descricaoUtil = (d?: string) => !!d && !/R\$|\+\s*\d/.test(d) && /\d+\s*x\s*\d+|\d+\s*(cm|mm|g|folhas?|fls|p[aá]ginas?|vias?)\b/i.test(d)
   // The deadline list (13/12) keeps them too: "Pronto em 2 a 3 dias úteis".
   const ehPrazo = opcoes.some((o) => /^prazo normal$/i.test(o.titulo))
-  if (!ehEntrega && !ehPrazo) for (const o of opcoes) if (!descricaoUtil(o.descricao)) o.descricao = undefined
+  // 13/12: the quantity list shows the price of each line, like the site
+  // ("250 a 499un · R$ 2,50 cada"); the exact number is asked after the tap.
+  const ehQuantidade = opcoes.filter((o) => /^\d[\d.]*\s*(a|-|até)\s*\d|^\d[\d.]*\s*(un\w*)?\s*(ou mais)?$|ou mais/i.test(o.titulo)).length >= Math.max(2, opcoes.length - 1)
+  if (!ehEntrega && !ehPrazo && !ehQuantidade) for (const o of opcoes) if (!descricaoUtil(o.descricao)) o.descricao = undefined
+
+  // 13/12 20h35: he asked for "botton 44mm" and got a carousel with 44 and
+  // 58mm. When the model is already chosen, only its photo goes, then the
+  // question.
+  const fotoProduto = typeof (data as { foto_produto?: unknown }).foto_produto === 'string' ? ((data as { foto_produto?: string }).foto_produto ?? '').trim() : ''
+  if (fotoProduto && !opcoes.some((o) => o.produto)) await enviarFotoProduto(chatId, fotoProduto, replyTo)
 
   // Asking a question with no options at all would end the turn in silence,
   // since the model is told to write nothing else after calling this tool.
