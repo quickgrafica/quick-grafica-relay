@@ -4683,7 +4683,7 @@ async function receberFicha(chatId: string, responseJson: string | undefined, re
 // reference, photos or a logo). The images themselves are asked for in the
 // chat right after, since a picture inside a form is much harder to receive.
 // Off until the owner says yes to publishing the form on Meta.
-const FICHA_ARTE_ATIVA = false
+const FICHA_ARTE_ATIVA = true
 const FICHA_ARTE_NOME = 'quick_ficha_arte_v1'
 const simNao = (sim: string, nao: string) => [
   { id: 'sim', title: sim },
@@ -4733,11 +4733,12 @@ const FICHA_ARTE_JSON = {
     },
   ],
 }
-let fichaArteFlow: { id: string; status: string; at: number } | undefined
+const fichaArtePorConta = new Map<string, { id: string; status: string; at: number }>()
 const fichaArteEnviada = new Map<string, number>()
 
 async function garantirFichaArte(waba: string): Promise<{ id: string; status: string } | undefined> {
-  if (fichaArteFlow && (fichaArteFlow.status === 'PUBLISHED' || Date.now() - fichaArteFlow.at < 10 * 60 * 1000)) return fichaArteFlow
+  const salvo = fichaArtePorConta.get(waba)
+  if (salvo && (salvo.status === 'PUBLISHED' || Date.now() - salvo.at < 10 * 60 * 1000)) return salvo.id ? salvo : undefined
   const lista = await graphWaba(waba, '/flows?fields=id,name,status')
   if (!lista.ok) {
     console.error('ficha-arte: não consegui consultar os fluxos da conta:', JSON.stringify(lista.data).slice(0, 400))
@@ -4750,8 +4751,10 @@ async function garantirFichaArte(waba: string): Promise<{ id: string; status: st
       if (pub.ok) achado.status = 'PUBLISHED'
       else console.error('ficha-arte: Meta recusou publicar a ficha:', JSON.stringify(pub.data).slice(0, 400))
     }
-    fichaArteFlow = { id: achado.id, status: achado.status, at: Date.now() }
-    return fichaArteFlow
+    const f = { id: achado.id, status: achado.status, at: Date.now() }
+    fichaArtePorConta.set(waba, f)
+    console.log(`ficha-arte: fluxo "${FICHA_ARTE_NOME}" na conta ${waba} — ${f.status}`)
+    return f
   }
   const criado = await graphWaba(waba, '/flows', {
     method: 'POST',
@@ -4759,14 +4762,15 @@ async function garantirFichaArte(waba: string): Promise<{ id: string; status: st
   })
   if (!criado.ok) {
     console.error('ficha-arte: Meta recusou criar a ficha:', JSON.stringify(criado.data).slice(0, 600))
-    fichaArteFlow = { id: '', status: 'ERRO', at: Date.now() }
+    fichaArtePorConta.set(waba, { id: '', status: 'ERRO', at: Date.now() })
     return undefined
   }
   const d = criado.data as { id?: string; validation_errors?: unknown[] }
   if (d.validation_errors?.length) console.error('ficha-arte: avisos da Meta ao criar:', JSON.stringify(d.validation_errors).slice(0, 600))
-  fichaArteFlow = { id: d.id ?? '', status: d.validation_errors?.length ? 'DRAFT' : 'PUBLISHED', at: Date.now() }
-  console.log(`ficha-arte: fluxo "${FICHA_ARTE_NOME}" criado na conta ${waba} — ${fichaArteFlow.status}`)
-  return fichaArteFlow
+  const f = { id: d.id ?? '', status: d.validation_errors?.length ? 'DRAFT' : 'PUBLISHED', at: Date.now() }
+  fichaArtePorConta.set(waba, f)
+  console.log(`ficha-arte: fluxo "${FICHA_ARTE_NOME}" criado na conta ${waba} — ${f.status}`)
+  return f
 }
 
 // Sent once per conversation, right after the customer says there is no art.
@@ -9930,6 +9934,7 @@ async function checarLigacaoMeta(): Promise<void> {
       garantirModelosPedido(WABA_ID)
     }
     for (const waba of wabas) {
+      if (FICHA_ARTE_ATIVA) await garantirFichaArte(waba)
       const r = await wabaSubscribedApps(waba, 'GET')
       const apps: any[] = (r.data as any)?.data ?? []
       const ids = apps.map((a) => String(a?.whatsapp_business_api_data?.id ?? a?.id ?? ''))
