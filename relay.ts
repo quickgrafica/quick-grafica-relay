@@ -4874,7 +4874,7 @@ async function handleWizardTap(chatId: string, id: string, replyTo?: string, pus
     if (id === 'wiz|acompanhar') {
       logMessage({ direction: 'in', chatId, text: '📦 Cliente tocou em "Acompanhar pedido"', timestamp: Date.now() })
       acompanhandoPedido.set(chatId, Date.now())
-      await sendText(chatId, 'Claro! Me passa o número do pedido ou o nome em que ele foi feito, que eu já passo pra equipe ver como está. 🙂', replyTo)
+      await sendText(chatId, 'Claro! Me passa o número do pedido, que eu já vejo como ele está. 🙂', replyTo)
       return
     }
     // Asking for a human and being told "tell me, I'll help you here" is the
@@ -6917,6 +6917,8 @@ async function handleWithAIInterno(
     if (desde !== undefined) {
       acompanhandoPedido.delete(chatId)
       if (Date.now() - desde < 30 * 60 * 1000 && !temMidiaPendente(chatId)) {
+        // 14/12: the status comes from the site when the order is this chat's.
+        if (await responderAcompanhamento(chatId, userText)) return
         void avisarEquipe(chatId, pushName, `📦 Acompanhar pedido: ${userText.trim().slice(0, 100)}`, 'acompanhar')
         const quando = horarioDeAtendimento() ? 'já já te respondem por aqui' : `te respondem por aqui ${proximaAbertura()}`
         await sendText(chatId, `Prontinho! Passei pra equipe e ${quando} com a situação do seu pedido. 🙂`)
@@ -9002,82 +9004,276 @@ process.on('SIGINT', () => shutdown('SIGINT'))
 // 14/12: does the store's API, with the same token as the catalog, answer
 // for orders? Logs only the HTTP status and the field names of one record —
 // never a customer's data — so the order-status lookup can be planned.
-// Teste de estrutura da API de pedidos: registra só nomes de campos e os
-// valores de campos de situação/etapa/frete (curtos), nunca dados de cliente.
-const SONDA_PROIBIDO = /nome|cpf|cnpj|email|e_mail|telefone|fone|celular|whats|endereco|cep|rua|bairro|cidade|obs|cliente|rastreio|documento|usuario|nf|chave/i
-const SONDA_SITUACAO = /status|situa|etapa|fase|andamento|produc|tipo|balcao|origem|entreg|retir|pronto|finaliz|cancel/i
-function sondaChaves(o: unknown): string {
-  if (!o || typeof o !== 'object') return typeof o
-  if (Array.isArray(o)) return `lista(${o.length})` + (o.length ? `[${sondaChaves(o[0])}]` : '')
-  return Object.entries(o as Record<string, unknown>)
-    .map(([k, v]) => (v && typeof v === 'object' && !Array.isArray(v) ? `${k}{${Object.keys(v as object).join(',')}}` : Array.isArray(v) ? `${k}[${v.length}]` : k))
-    .join(',')
+// ── Pedidos do site (Imprimastore) ─────────────────────────────────────────
+// 14/12: a situação fica em cada item (itens[].status), como número. A lista
+// do painel, na ordem, é a hipótese do código (1 = primeira). Os 6, 7 e 11 dos
+// pedidos recentes batem com Disponível para retirada, Material retirado e
+// Entregue. Enquanto o usuário confere com o painel, os avisos vão só para o
+// número da equipe (AVISOS_CLIENTE_ATIVOS = false). Nada de cliente vai para
+// o log: só número do pedido e situação.
+const SITUACOES_PEDIDO: Record<string, string> = {
+  '1': 'Aguardando confirmação do pagamento', '2': 'Pendente', '3': 'Em produção', '4': 'Em impressão',
+  '5': 'Em acabamento', '6': 'Disponível para retirada', '7': 'Material retirado', '8': 'Rejeitado',
+  '9': 'Aguardando envio', '10': 'Em transporte', '11': 'Entregue', '12': 'Despachado', '13': 'Cancelado',
+  '14': 'Cancelado pelo cliente', '15': 'Em análise', '16': 'Pedido realizado, aguardando aprovação',
+  '17': 'Entregue ao cliente pelo motorista', '18': 'Em fase final de produção', '19': 'Produção concluída, em separação',
 }
-function sondaValores(regs: unknown[], acc: Map<string, Set<string>>, prefixo = ''): void {
-  for (const r of regs) {
-    if (!r || typeof r !== 'object' || Array.isArray(r)) continue
-    for (const [k, v] of Object.entries(r as Record<string, unknown>)) {
-      const nome = prefixo + k
-      if (SONDA_PROIBIDO.test(k)) continue
-      if (Array.isArray(v) && /itens|produtos|etapas|historico|status/i.test(k)) { sondaValores(v, acc, nome + '.'); continue }
-      if (v && typeof v === 'object') { if (SONDA_SITUACAO.test(k)) sondaValores([v], acc, nome + '.'); continue }
-      if (!SONDA_SITUACAO.test(k)) continue
-      const txt = String(v)
-      if (txt.length > 40) continue
-      const set = acc.get(nome) ?? new Set<string>()
-      if (set.size < 15) set.add(txt)
-      acc.set(nome, set)
-    }
-  }
+const AVISOS_CLIENTE_ATIVOS = false
+const SIT_PRONTO = new Set(['6'])
+const SIT_TRANSPORTE = new Set(['10', '12'])
+const SIT_FINALIZADO = new Set(['7', '11', '17'])
+const SIT_CANCELADO = new Set(['8', '13', '14'])
+
+interface PedidoSite { id: string; cliente: string; freteTipo: string; rastreio: string; codigos: string[] }
+type FasePedido = 'pronto' | 'transporte' | 'finalizado' | 'cancelado' | 'andamento'
+
+function nomeSituacao(cod: string): string {
+  return SITUACOES_PEDIDO[cod] ?? `situação ${cod}`
 }
-async function sondaGet(raiz: string, caminho: string): Promise<{ status: number; data: unknown }> {
+function fasePedido(p: PedidoSite): FasePedido {
+  const ativos = p.codigos.filter((c) => !SIT_CANCELADO.has(c))
+  if (!ativos.length) return 'cancelado'
+  if (ativos.every((c) => SIT_FINALIZADO.has(c))) return 'finalizado'
+  const emAndamento = ativos.some((c) => !SIT_FINALIZADO.has(c) && !SIT_PRONTO.has(c) && !SIT_TRANSPORTE.has(c))
+  if (emAndamento) return 'andamento'
+  if (ativos.some((c) => SIT_TRANSPORTE.has(c))) return 'transporte'
+  return 'pronto'
+}
+function situacaoLegivel(p: PedidoSite): string {
+  const nomes = [...new Set(p.codigos.map(nomeSituacao))]
+  return nomes.join(' / ') || 'sem itens'
+}
+
+function raizApiSite(): string | null {
+  const base = process.env.QUICK_API_URL
+  if (!base || !process.env.QUICK_API_TOKEN) return null
+  return base.replace(/\/produtos.*$/, '')
+}
+async function getApiSite(caminho: string): Promise<{ status: number; data: unknown }> {
+  const raiz = raizApiSite()
+  if (!raiz) return { status: 0, data: null }
   const res = await fetch(`${raiz}${caminho}`, {
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${process.env.QUICK_API_TOKEN}` },
     signal: AbortSignal.timeout(API_TIMEOUT_MS),
   })
   let data: unknown = null
-  try { data = await res.json() } catch { data = 'nao-json' }
+  try { data = await res.json() } catch { data = null }
   return { status: res.status, data }
 }
-async function sondarApiPedidos(): Promise<void> {
-  const base = process.env.QUICK_API_URL
-  if (!base || !process.env.QUICK_API_TOKEN) return
-  const raiz = base.replace(/\/produtos.*$/, '')
-  try {
-    const lista = await sondaGet(raiz, '/pedidos?pagina=1')
-    const d = (lista.data ?? {}) as { registros?: unknown[]; paginacao?: unknown }
-    const regs = Array.isArray(d.registros) ? d.registros : []
-    console.log(`pedidos-api: lista HTTP ${lista.status}, ${regs.length} pedidos, paginacao{${d.paginacao && typeof d.paginacao === 'object' ? Object.keys(d.paginacao).join(',') : ''}}`)
-    const r0 = regs[0] as Record<string, unknown> | undefined
-    if (r0) {
-      console.log(`pedidos-api: itens[0] → ${sondaChaves(Array.isArray(r0.itens) ? r0.itens[0] : r0.itens)}`.slice(0, 900))
-      console.log(`pedidos-api: pagamentos[0] → ${sondaChaves(Array.isArray(r0.pagamentos) ? r0.pagamentos[0] : r0.pagamentos)}`.slice(0, 600))
-      console.log(`pedidos-api: cliente → ${sondaChaves(r0.cliente)}`.slice(0, 400))
-    }
-    const acc = new Map<string, Set<string>>()
-    sondaValores(regs, acc)
-    for (const [k, set] of acc) console.log(`pedidos-api: valores de ${k} → ${[...set].join(' | ')}`.slice(0, 600))
-    if (r0 && (typeof r0.id === 'number' || typeof r0.id === 'string')) {
-      const det = await sondaGet(raiz, `/pedidos/${encodeURIComponent(String(r0.id))}`)
-      const dd = det.data as Record<string, unknown> | null
-      const reg = dd && typeof dd === 'object' && 'registros' in dd ? (Array.isArray(dd.registros) ? dd.registros[0] : dd.registros) : dd
-      console.log(`pedidos-api: detalhe HTTP ${det.status} → ${sondaChaves(reg)}`.slice(0, 900))
-      const accD = new Map<string, Set<string>>()
-      if (reg && typeof reg === 'object') sondaValores([reg], accD)
-      for (const [k, set] of accD) if (!acc.has(k)) console.log(`pedidos-api: detalhe, valores de ${k} → ${[...set].join(' | ')}`.slice(0, 600))
-    }
-  } catch (err) {
-    console.log(`pedidos-api: lista falhou: ${(err as Error).message}`)
+function lerPedidoSite(r: unknown): PedidoSite | null {
+  if (!r || typeof r !== 'object') return null
+  const o = r as Record<string, unknown>
+  if (o.id === undefined || o.id === null) return null
+  const itens = Array.isArray(o.itens) ? o.itens : []
+  const codigos = itens
+    .map((i) => (i && typeof i === 'object' ? (i as Record<string, unknown>).status : undefined))
+    .filter((c) => c !== undefined && c !== null && c !== '')
+    .map((c) => String(c))
+  return {
+    id: String(o.id),
+    cliente: o.cliente === undefined || o.cliente === null ? '' : String(o.cliente),
+    freteTipo: typeof o.frete_tipo === 'string' ? o.frete_tipo : '',
+    rastreio: typeof o.frete_rastreio === 'string' ? o.frete_rastreio : '',
+    codigos,
   }
-  for (const caminho of ['/pedidos/status', '/status-pedidos', '/situacoes', '/pedidos-status', '/ordens-servico', '/os']) {
+}
+let ordemPaginasLogada = false
+// The 50 newest orders. Page order isn't documented, so page 1 and the last two
+// pages are read and the newest ids kept.
+async function pedidosRecentes(qtd = 50): Promise<PedidoSite[]> {
+  const primeira = await getApiSite('/pedidos?pagina=1')
+  if (primeira.status !== 200) throw new Error(`HTTP ${primeira.status}`)
+  const d = (primeira.data ?? {}) as { registros?: unknown[]; paginacao?: { total_paginas?: unknown } }
+  let regs = Array.isArray(d.registros) ? [...d.registros] : []
+  const total = Number(d.paginacao?.total_paginas) || 1
+  for (const pg of [total, total - 1]) {
+    if (pg <= 1) continue
+    const r = await getApiSite(`/pedidos?pagina=${pg}`)
+    const dd = (r.data ?? {}) as { registros?: unknown[] }
+    if (Array.isArray(dd.registros)) regs = regs.concat(dd.registros)
+  }
+  const vistos = new Map<string, PedidoSite>()
+  for (const r of regs) {
+    const p = lerPedidoSite(r)
+    if (p) vistos.set(p.id, p)
+  }
+  const lista = [...vistos.values()].sort((x, y) => Number(y.id) - Number(x.id))
+  if (!ordemPaginasLogada) {
+    ordemPaginasLogada = true
+    const ids1 = (Array.isArray(d.registros) ? d.registros : []).map((r) => lerPedidoSite(r)?.id).filter(Boolean)
+    console.log(`pedidos: ${total} página(s); página 1 vai do nº ${ids1[0] ?? '?'} ao nº ${ids1[ids1.length - 1] ?? '?'}; mais novo lido nº ${lista[0]?.id ?? '?'}`)
+  }
+  return lista.slice(0, qtd)
+}
+
+// Customer phone, to check that an order belongs to who is asking and to know
+// where a notice would go. The endpoint isn't documented: a few are tried once
+// and the one that answers is kept. Only field names are logged.
+let caminhoClientes: string | null | undefined
+async function telefoneDoCliente(clienteId: string): Promise<string | null> {
+  if (!clienteId || caminhoClientes === null) return null
+  const tentativas = caminhoClientes ? [caminhoClientes] : ['/clientes/{id}', '/clientes?id={id}', '/cliente/{id}']
+  for (const modelo of tentativas) {
     try {
-      const r = await sondaGet(raiz, `${caminho}?pagina=1`)
+      const r = await getApiSite(modelo.replace('{id}', encodeURIComponent(clienteId)))
       const dd = r.data as Record<string, unknown> | null
-      const reg = dd && typeof dd === 'object' && Array.isArray(dd.registros) ? dd.registros[0] : dd
-      console.log(`pedidos-api: ${caminho} → HTTP ${r.status} ${r.status === 200 ? sondaChaves(reg) : ''}`.slice(0, 400))
+      const reg = dd && typeof dd === 'object' && 'registros' in dd ? (Array.isArray(dd.registros) ? dd.registros[0] : dd.registros) : dd
+      if (r.status !== 200 || !reg || typeof reg !== 'object') {
+        if (caminhoClientes === undefined) console.log(`clientes-api: ${modelo} → HTTP ${r.status}`)
+        continue
+      }
+      const o = reg as Record<string, unknown>
+      if (caminhoClientes === undefined) console.log(`clientes-api: ${modelo} → HTTP 200, campos: ${Object.keys(o).join(',').slice(0, 500)}`)
+      caminhoClientes = modelo
+      const chaves = Object.keys(o).filter((k) => /cel|whats|fone|telefone|tel\b|phone/i.test(k))
+      chaves.sort((x, y) => Number(/cel|whats/i.test(y)) - Number(/cel|whats/i.test(x)))
+      for (const k of chaves) {
+        const dig = String(o[k] ?? '').replace(/\D/g, '')
+        if (dig.length >= 10) return dig
+      }
+      return null
     } catch (err) {
-      console.log(`pedidos-api: ${caminho} → falhou: ${(err as Error).message}`)
+      console.log(`clientes-api: ${modelo} → falhou: ${(err as Error).message}`)
     }
+  }
+  if (caminhoClientes === undefined) caminhoClientes = null
+  return null
+}
+function mesmoTelefone(a: string, b: string): boolean {
+  const x = a.replace(/\D/g, '').slice(-8)
+  const y = b.replace(/\D/g, '').slice(-8)
+  return x.length === 8 && x === y
+}
+
+// Team alert for the test phase, through the approved report template.
+async function avisoTesteEquipe(titulo: string, pedido: string, detalhe: string, link = '-'): Promise<void> {
+  if (!EQUIPE_WHATSAPP) return
+  const waba = WABA_ID
+  const destino = chatKey(EQUIPE_WHATSAPP, PHONE_NUMBER_ID)
+  const v2 = waba ? await statusModeloAviso(waba, false, MODELO_AVISO_V2) : { status: 'sem-waba' }
+  if (v2.status === 'APPROVED') {
+    const r = await waApi('/messages', {
+      messaging_product: 'whatsapp',
+      to: destino,
+      type: 'template',
+      template: {
+        name: MODELO_AVISO_V2.nome,
+        language: { code: 'pt_BR' },
+        components: [{ type: 'body', parameters: [titulo, '-', '-', pedido, '-', detalhe, link].map(paramModelo).map((text) => ({ type: 'text', text })) }],
+      },
+    })
+    if (r.ok) return
+    console.error('pedidos: aviso de teste recusado:', JSON.stringify(r.data).slice(0, 300))
+  }
+  const r = await sendText(destino, `🧪 *${titulo}*\n\n🧾 ${pedido}\n📌 ${detalhe}`)
+  if (!r.ok) console.error('pedidos: aviso de teste não entregue à equipe')
+}
+
+// What was already seen and sent, so each notice goes once and a restart
+// doesn't send them again.
+interface EstadoPedido { fase: FasePedido; avisos: Partial<Record<'pronto' | 'transporte' | 'feedback', number>> }
+const AVISOS_PEDIDOS_FILE = `${DATA_DIR}/avisos-pedidos.json`
+let avisosPedidos: { base?: number; pedidos: Record<string, EstadoPedido> } = { pedidos: {} }
+try {
+  avisosPedidos = JSON.parse(readFileSync(AVISOS_PEDIDOS_FILE, 'utf8'))
+  if (!avisosPedidos.pedidos) avisosPedidos.pedidos = {}
+} catch {
+  avisosPedidos = { pedidos: {} }
+}
+function salvarAvisosPedidos(): void {
+  try {
+    const ids = Object.keys(avisosPedidos.pedidos).sort((x, y) => Number(y) - Number(x))
+    for (const id of ids.slice(300)) delete avisosPedidos.pedidos[id]
+    writeFileSync(`${AVISOS_PEDIDOS_FILE}.tmp`, JSON.stringify(avisosPedidos))
+    renameSync(`${AVISOS_PEDIDOS_FILE}.tmp`, AVISOS_PEDIDOS_FILE)
+  } catch (err) {
+    console.error('pedidos: não salvei o estado dos avisos:', err)
+  }
+}
+
+let verificandoPedidos = false
+async function verificarPedidos(): Promise<void> {
+  if (verificandoPedidos || !raizApiSite()) return
+  verificandoPedidos = true
+  try {
+    const lista = await pedidosRecentes(50)
+    const primeiraVez = !avisosPedidos.base
+    if (primeiraVez) {
+      for (const p of lista) {
+        const fase = fasePedido(p)
+        // Already finished or already notified-worthy before we started: no
+        // notice and no feedback for those, only for what changes from now on.
+        avisosPedidos.pedidos[p.id] = { fase, avisos: { pronto: 1, transporte: 1, feedback: 1 } }
+      }
+      avisosPedidos.base = Date.now()
+      salvarAvisosPedidos()
+      const resumo = lista.slice(0, 12).map((p) => `nº ${p.id}: ${situacaoLegivel(p)}`).join(' · ')
+      console.log(`pedidos: ponto de partida gravado com ${lista.length} pedidos — ${resumo}`)
+      return
+    }
+    let mudou = false
+    for (const p of lista) {
+      const fase = fasePedido(p)
+      const antes = avisosPedidos.pedidos[p.id]
+      const est: EstadoPedido = antes ?? { fase: 'andamento', avisos: {} }
+      if (antes && antes.fase === fase) continue
+      est.fase = fase
+      avisosPedidos.pedidos[p.id] = est
+      mudou = true
+      const tipo = fase === 'pronto' ? 'pronto' : fase === 'transporte' ? 'transporte' : fase === 'finalizado' ? 'feedback' : null
+      if (!tipo || est.avisos[tipo]) continue
+      est.avisos[tipo] = Date.now()
+      const tel = await telefoneDoCliente(p.cliente)
+      const oQue =
+        tipo === 'pronto' ? 'aviso de pronto pra retirada' : tipo === 'transporte' ? `aviso de saiu pra entrega (${p.freteTipo || 'forma não informada'})` : 'pedido de feedback com 2 botões'
+      console.log(`pedidos: nº ${p.id} → ${situacaoLegivel(p)} — ${AVISOS_CLIENTE_ATIVOS ? 'avisaria' : 'teste'}: ${tipo} (telefone ${tel ? 'achado' : 'não achado'})`)
+      await avisoTesteEquipe(
+        'Teste do aviso de pedido 🧪',
+        `Pedido nº ${p.id} · agora: ${situacaoLegivel(p)}`,
+        `O cliente receberia: ${oQue} · telefone no site: ${tel ? 'achado' : 'não achado'} · confira no painel se a situação bate`,
+      )
+    }
+    if (mudou) salvarAvisosPedidos()
+  } catch (err) {
+    console.error('pedidos: não consegui ler os pedidos do site:', (err as Error).message)
+  } finally {
+    verificandoPedidos = false
+  }
+}
+function horaDeVerificarPedidos(agora = new Date()): boolean {
+  const { minutos } = partesBrasilia(agora)
+  return diaUtil(agora) && minutos >= 8 * 60 && minutos < 19 * 60
+}
+
+// "Acompanhar pedido": the customer sends the order number. The status is told
+// only when the order's customer phone is this same WhatsApp; anything else
+// goes to the team, without saying whether the number exists.
+async function responderAcompanhamento(chatId: string, texto: string): Promise<boolean> {
+  const num = texto.match(/\b(\d{3,8})\b/)?.[1]
+  if (!num || !raizApiSite()) return false
+  try {
+    const lista = await pedidosRecentes(150)
+    const p = lista.find((x) => x.id === num)
+    if (!p) {
+      console.log(`pedidos: consulta do nº ${num} — não está entre os recentes (chatId=${chatId})`)
+      return false
+    }
+    const tel = await telefoneDoCliente(p.cliente)
+    if (!tel || !mesmoTelefone(tel, splitChat(chatId).to)) {
+      console.log(`pedidos: consulta do nº ${num} — telefone ${tel ? 'diferente' : 'não achado'}, vai pra equipe (chatId=${chatId})`)
+      return false
+    }
+    const fase = fasePedido(p)
+    let msg = `Achei! Seu pedido nº ${p.id} está assim: *${situacaoLegivel(p)}*.`
+    if (fase === 'pronto') msg += '\n\nJá pode retirar, de segunda a sexta, das 8h30 às 18h30. 🙂'
+    else if (fase === 'transporte') msg += `\n\nEle saiu pra entrega${p.freteTipo ? ` por ${p.freteTipo}` : ''}.${p.rastreio ? `\nCódigo de rastreio: ${p.rastreio}` : ''}`
+    else if (fase === 'andamento') msg += '\n\nAssim que ficar pronto, a gente te avisa por aqui. 🙂'
+    const r = await sendText(chatId, msg)
+    console.log(`pedidos: consulta do nº ${num} respondida pela Sophia (chatId=${chatId})`)
+    return r.ok
+  } catch (err) {
+    console.error('pedidos: consulta falhou:', (err as Error).message)
+    return false
   }
 }
 
@@ -9090,6 +9286,7 @@ serve({ fetch: app.fetch, port: PORT }, (info) => {
   // lands, and keeps answering if it never does.
   void refreshCatalogFromApi()
   setInterval(() => void refreshCatalogFromApi(), CATALOG_REFRESH_MS)
-  void sondarApiPedidos()
+  setTimeout(() => void verificarPedidos(), 60 * 1000)
+  setInterval(() => { if (horaDeVerificarPedidos()) void verificarPedidos() }, 60 * 60 * 1000)
   setInterval(() => void verificarRetomadas().catch((err) => console.error('retomada:', err)), 10 * 60 * 1000)
 })
