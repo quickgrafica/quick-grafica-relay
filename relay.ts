@@ -4450,6 +4450,9 @@ const MODELO_PEDIDO_ENTREGA: ModeloAviso = {
 // so this runs from there too, once per account.
 const modelosPedidoGarantidos = new Set<string>()
 function garantirModelosPedido(waba: string): void {
+  // Order notices are on hold with the order lookup (14/12): no template is
+  // created or checked while it is off.
+  if (!CONSULTA_PEDIDOS_SITE) return
   if (!waba || modelosPedidoGarantidos.has(waba)) return
   modelosPedidoGarantidos.add(waba)
   for (const def of [MODELO_PEDIDO_RETIRADA, MODELO_PEDIDO_ENTREGA]) {
