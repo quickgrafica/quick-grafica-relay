@@ -3227,6 +3227,9 @@ interface ClienteInfo {
   // the first closed order. Kept only here and sent to the team's number.
   ficha?: FichaCadastro
   fichaEnviadaEm?: number
+  // Which form was sent: a customer who got v1 and didn't fill it gets v2
+  // on the next order without waiting the 30 days.
+  fichaEnviadaV?: string
 }
 
 interface FichaCadastro {
@@ -3235,8 +3238,15 @@ interface FichaCadastro {
   documento: string
   telefone: string
   email: string
+  // v1 had one address field; v2 (14/12) asks street, number, district and
+  // city apart, plus optional notes. `endereco` stays as the joined line.
   endereco: string
+  rua?: string
+  numero?: string
+  bairro?: string
+  cidade?: string
   cep: string
+  observacoes?: string
   em: number
 }
 
@@ -3287,6 +3297,7 @@ try {
           anuncio: lerAnuncio((c as Record<string, unknown>).anuncio),
           ficha: lerFicha((c as Record<string, unknown>).ficha),
           fichaEnviadaEm: typeof (c as Record<string, unknown>).fichaEnviadaEm === 'number' ? (c as Record<string, unknown>).fichaEnviadaEm as number : undefined,
+          fichaEnviadaV: typeof (c as Record<string, unknown>).fichaEnviadaV === 'string' ? (c as Record<string, unknown>).fichaEnviadaV as string : undefined,
         }
       }
     }
@@ -3312,14 +3323,20 @@ function lerFicha(v: unknown): FichaCadastro | undefined {
   if (!v || typeof v !== 'object') return undefined
   const f = v as Record<string, unknown>
   const str = (x: unknown) => (typeof x === 'string' && x.trim() ? x.trim().slice(0, 200) : '')
+  const rua = str(f.rua), numero = str(f.numero), bairro = str(f.bairro), cidade = str(f.cidade)
   const ficha: FichaCadastro = {
     nome: str(f.nome),
     empresa: str(f.empresa) || undefined,
     documento: str(f.documento),
     telefone: str(f.telefone),
     email: str(f.email),
-    endereco: str(f.endereco),
+    endereco: str(f.endereco) || [[rua, numero].filter(Boolean).join(', '), bairro, cidade].filter(Boolean).join(' - '),
+    rua: rua || undefined,
+    numero: numero || undefined,
+    bairro: bairro || undefined,
+    cidade: cidade || undefined,
     cep: str(f.cep),
+    observacoes: str(f.observacoes) || undefined,
     em: Number(f.em) || Date.now(),
   }
   return ficha.nome || ficha.documento || ficha.email ? ficha : undefined
@@ -4453,7 +4470,9 @@ async function statusModeloAviso(waba: string, forcar = false, def: ModeloAviso 
 // publishes the Flow in the WhatsApp account itself, like the team template.
 // The form is static (no endpoint): the answers come back in the webhook as
 // an nfm_reply. No model call anywhere in this path.
-const FICHA_FLOW_NOME = 'quick_ficha_cadastro_v1'
+// v2 (14/12): a published Flow can't be edited, so the new fields came with
+// a new name. v1 stays in the account, unused.
+const FICHA_FLOW_NOME = 'quick_ficha_cadastro_v2'
 const FICHA_REENVIO_MS = 30 * 24 * 60 * 60 * 1000
 const FICHA_FLOW_JSON = {
   version: '6.0',
@@ -4476,8 +4495,12 @@ const FICHA_FLOW_JSON = {
           { type: 'TextInput', name: 'documento', label: 'CPF ou CNPJ', 'input-type': 'text', required: true, 'helper-text': 'Só os números' },
           { type: 'TextInput', name: 'telefone', label: 'Telefone', 'input-type': 'phone', required: true, 'init-value': '${data.telefone}' },
           { type: 'TextInput', name: 'email', label: 'E-mail', 'input-type': 'email', required: true },
-          { type: 'TextInput', name: 'endereco', label: 'Endereço', 'input-type': 'text', required: true, 'helper-text': 'Rua, número, bairro e cidade' },
-          { type: 'TextInput', name: 'cep', label: 'CEP', 'input-type': 'text', required: true },
+          { type: 'TextInput', name: 'rua', label: 'Rua', 'input-type': 'text', required: true },
+          { type: 'TextInput', name: 'numero', label: 'Número', 'input-type': 'text', required: true, 'helper-text': 'Com o complemento, se tiver' },
+          { type: 'TextInput', name: 'bairro', label: 'Bairro', 'input-type': 'text', required: true },
+          { type: 'TextInput', name: 'cidade', label: 'Cidade', 'input-type': 'text', required: true },
+          { type: 'TextInput', name: 'cep', label: 'CEP', 'input-type': 'text', required: true, 'helper-text': 'Só os números' },
+          { type: 'TextArea', name: 'observacoes', label: 'Observações', required: false, 'helper-text': 'Opcional' },
           {
             type: 'Footer',
             label: 'Enviar ficha',
@@ -4489,8 +4512,12 @@ const FICHA_FLOW_JSON = {
                 documento: '${form.documento}',
                 telefone: '${form.telefone}',
                 email: '${form.email}',
-                endereco: '${form.endereco}',
+                rua: '${form.rua}',
+                numero: '${form.numero}',
+                bairro: '${form.bairro}',
+                cidade: '${form.cidade}',
                 cep: '${form.cep}',
+                observacoes: '${form.observacoes}',
               },
             },
           },
@@ -4540,7 +4567,7 @@ async function garantirFichaCadastro(waba: string): Promise<{ id: string; status
 async function talvezEnviarFicha(chatId: string): Promise<void> {
   const cliente = clientes[chatId]
   if (!cliente || fichaCompleta(cliente.ficha)) return
-  if (cliente.fichaEnviadaEm && Date.now() - cliente.fichaEnviadaEm < FICHA_REENVIO_MS) return
+  if (cliente.fichaEnviadaEm && (cliente.fichaEnviadaV ?? 'quick_ficha_cadastro_v1') === FICHA_FLOW_NOME && Date.now() - cliente.fichaEnviadaEm < FICHA_REENVIO_MS) return
   const waba = wabaPorNumero.get(splitChat(chatId).phoneId) || WABA_ID
   const flow = waba ? await garantirFichaCadastro(waba) : undefined
   if (!flow?.id || flow.status !== 'PUBLISHED') {
@@ -4576,6 +4603,7 @@ async function talvezEnviarFicha(chatId: string): Promise<void> {
   const r = await waApi('/messages', msgBody)
   if (r.ok) {
     cliente.fichaEnviadaEm = Date.now()
+    cliente.fichaEnviadaV = FICHA_FLOW_NOME
     saveClientes()
     logMessage({ direction: 'out', chatId, text: `${texto}\n[Preencher ficha]`, timestamp: Date.now() })
     console.log(`ficha: enviada (chatId=${chatId})`)
@@ -4607,6 +4635,7 @@ async function receberFicha(chatId: string, responseJson: string | undefined, re
     `tel ${ficha.telefone}`,
     `e-mail ${ficha.email}`,
     `${ficha.endereco}, CEP ${ficha.cep}`,
+    ficha.observacoes ? `obs: ${ficha.observacoes}` : '',
   ].filter(Boolean)
   void avisarEquipe(chatId, pushName, partes.join(' · '), 'cadastro')
 }
@@ -5138,6 +5167,16 @@ async function enviarComPerguntaPadrao(chatId: string, texto: string, replyTo?: 
   const p = perguntaPadrao(texto)
   chatAtual = ''
   if (!p) return false
+  // 13/12 22h50: "Quantos adesivos? Me manda o número." + "E pra quando…?"
+  // viravam duas perguntas na mesma vez, e o cliente respondeu as duas,
+  // embolando o resto. Uma pergunta por mensagem: se o texto de cima já
+  // pergunta algo, vai só ele, e a pergunta padrão fica pra próxima vez.
+  if (p.intro.includes('?')) {
+    console.log(`ai: duas perguntas na mesma resposta — mandando só a primeira, sem "${p.pergunta.slice(0, 40)}" (chatId=${chatId})`)
+    const sent = await sendText(chatId, p.intro.trim(), replyTo)
+    if (!sent.ok) console.error('ai: send failed:', sent.data)
+    return true
+  }
   console.log(`ai: pergunta padrão virou botões sem nova chamada: "${p.pergunta.slice(0, 50)}" (chatId=${chatId})`)
   if (semEnfeite(p.intro)) {
     const sent = await sendText(chatId, p.intro, replyTo)
@@ -6263,6 +6302,48 @@ function opcoesEmLista(text: string): { intro: string; pergunta: string; opcoes:
   return { intro: linhas.slice(0, comDetalhe ? fim : i + 1).join('\n').trim(), pergunta, opcoes }
 }
 
+// 13/12 22h50: "Como você quer receber o pedido?" seguida de "• Retirar no
+// escrit. / • Shopping Oiapoque / • Motoboy/Uber / • Correios" saiu como texto
+// — a pergunta vinha antes da lista, e só o formato "lista e depois pergunta"
+// virava botões. Este é o outro formato: a pergunta e, no fim, os itens.
+function opcoesDepoisDaPergunta(text: string): { intro: string; pergunta: string; opcoes: Array<{ titulo: string; descricao?: string; valor: string }> } | null {
+  const linhas = text.split('\n').map((l) => l.trim())
+  let i = linhas.length - 1
+  while (i >= 0 && !linhas[i]) i--
+  const itens: string[] = []
+  while (i >= 0 && linhas[i] && MARCADOR_LISTA.test(linhas[i])) {
+    itens.unshift(linhas[i])
+    i--
+  }
+  if (itens.length < 2 || itens.length > 10) return null
+  while (i >= 0 && !linhas[i]) i--
+  if (i < 0) return null
+  const ultimaAntes = linhas[i].replace(/\*/g, '').trim()
+  const q = ultimaAntes.lastIndexOf('?')
+  if (q < 0 || ultimaAntes.length - q > 3) return null
+  const corte = Math.max(ultimaAntes.lastIndexOf('. ', q), ultimaAntes.lastIndexOf('! ', q))
+  const pergunta = (corte >= 0 ? ultimaAntes.slice(corte + 2) : ultimaAntes).trim()
+  if (pergunta.length > 120) return null
+  const limite = itens.length <= 3 ? 20 : 24
+  const opcoes: Array<{ titulo: string; descricao?: string; valor: string }> = []
+  for (const bruto of itens) {
+    const limpo = bruto.replace(MARCADOR_LISTA, '').replace(/\*/g, '').trim()
+    if (!limpo) return null
+    const c = limpo.match(/\s+[—–-]\s+|:\s+|\s+\(/)
+    let titulo = limpo
+    let descricao: string | undefined
+    if (c && c.index !== undefined && c.index > 0) {
+      titulo = limpo.slice(0, c.index).trim()
+      descricao = limpo.slice(c.index + c[0].length).replace(/\)$/, '').trim() || undefined
+    }
+    if (titulo.length > limite) return null
+    opcoes.push({ titulo, descricao: descricao?.slice(0, 72), valor: limpo })
+  }
+  if (new Set(opcoes.map((o) => o.titulo.toLowerCase())).size !== opcoes.length) return null
+  const antes = [...linhas.slice(0, i), corte >= 0 ? ultimaAntes.slice(0, corte + 1) : ''].join('\n').trim()
+  return { intro: antes, pergunta, opcoes }
+}
+
 // "Qual você prefere: 80x200cm ou 100x200cm?" — the options inside the closing
 // question itself. Only the unambiguous shape is split: a colon (or "entre")
 // followed by short items joined by commas and "ou". Everything before the
@@ -6415,6 +6496,35 @@ const TRIAGEM_ADESIVO = {
     { titulo: 'Carro ou área grande', valor: 'O adesivo é pra carro ou área grande' },
     { titulo: 'Ainda não sei', descricao: 'Me ajuda a escolher', valor: 'Ainda não sei qual adesivo, me ajuda a escolher' },
   ],
+}
+// 13/12: quase todo adesivo sai da Folha Adesivo Personalizado — o formato
+// vem do corte/meio-corte (redondo, quadrado, no contorno), e o material sai
+// do uso. Essas respostas da pergunta de filtro mostram a foto da folha e a
+// lista de materiais sem chamar a IA; vitrine, parede/chão e carro seguem
+// com a IA, que tem produto próprio pra cada um.
+const FOLHA_ADESIVO = 'Folha Adesivo Personalizado'
+const MATERIAIS_FOLHA: Record<string, { titulo: string; descricao: string }> = {
+  pb: { titulo: 'Papel adesivo brilho', descricao: 'O mais em conta, pra lugar seco' },
+  pf: { titulo: 'Papel adesivo fosco', descricao: 'Sem reflexo, pra lugar seco' },
+  co: { titulo: 'Couchê adesivo', descricao: 'Semibrilho, ótimo pra rótulo e etiqueta' },
+  vb: { titulo: 'Vinil brilho', descricao: 'Resiste à água e dura mais' },
+  vf: { titulo: 'Vinil fosco', descricao: 'Resiste à água, sem reflexo' },
+  vt: { titulo: 'Vinil transparente', descricao: 'Sem fundo, aparece o que está atrás' },
+  vm: { titulo: 'Vinil metalizado', descricao: 'Efeito prata que chama atenção' },
+}
+const MATERIAIS_POR_USO: Record<string, string[]> = {
+  [TRIAGEM_ADESIVO.opcoes[0].valor]: ['pb', 'pf', 'co'],
+  [TRIAGEM_ADESIVO.opcoes[1].valor]: ['vb', 'vf', 'vt'],
+  [TRIAGEM_ADESIVO.opcoes[2].valor]: ['vm', 'vt', 'vb'],
+  [TRIAGEM_ADESIVO.opcoes[6].valor]: ['pb', 'pf', 'co', 'vb', 'vf', 'vt', 'vm'],
+}
+function materiaisDaFolha(texto: string): Array<{ titulo: string; descricao: string; valor: string }> | undefined {
+  const chaves = MATERIAIS_POR_USO[texto.trim()]
+  if (!chaves) return undefined
+  return chaves.map((k) => ({
+    ...MATERIAIS_FOLHA[k],
+    valor: `Adesivo na ${FOLHA_ADESIVO}, material ${MATERIAIS_FOLHA[k].titulo.toLowerCase()}`,
+  }))
 }
 function triagemAdesivo(texto: string): boolean {
   return !/\d/.test(texto) && TRIAGEM_ADESIVO.re.test(texto) && !TRIAGEM_ADESIVO.ja.test(texto)
@@ -6695,6 +6805,34 @@ async function handleWithAI(chatId: string, wamid: string, userText: string, seq
   }
 }
 
+// 13/12 22h50: o valor saiu três vezes antes do resumo ("fica R$ 25,80",
+// "Valor confirmado… R$ 38,70"), contra a regra de dar o preço só no fim.
+// Até o resumo (ou até o cliente perguntar o valor), a frase com R$ sai do
+// texto; taxa de entrega e frete ficam, porque fazem parte da escolha.
+const PEDIU_PRECO = /quanto|valor|pre[cç]o|custa|r\$|or[cç]amento|caro|barat/i
+function semPrecoAntesDoResumo(chatId: string, texto: string, userText: string): string {
+  if (!/R\$\s*\d/.test(texto)) return texto
+  if (/resumo do pedido|total/i.test(texto)) return texto
+  if (PEDIU_PRECO.test(userText) || pendingOrder.has(chatId) || negociacaoPix.has(chatId)) return texto
+  let tirou = 0
+  const linhas = texto.split('\n').map((linha) => {
+    const t = linha.trim()
+    if (!t || /^(\[|•|-|\d+[.)])/.test(t)) return linha
+    const frases = t.split(/(?<=[.!?])\s+/)
+    const ficam = frases.filter((f) => {
+      const preco = /R\$\s*\d/.test(f) && !/entrega|frete|taxa|sedex|correios|motoboy/i.test(f)
+      if (preco) tirou++
+      return !preco
+    })
+    return ficam.join(' ')
+  })
+  if (!tirou) return texto
+  const novo = linhas.join('\n').replace(/\n{3,}/g, '\n\n').trim()
+  if (!novo) return texto
+  console.log(`ai: valor antes do resumo tirado do texto (${tirou} frase${tirou > 1 ? 's' : ''}) (chatId=${chatId})`)
+  return novo
+}
+
 async function handleWithAIInterno(
   chatId: string,
   wamid: string,
@@ -6844,6 +6982,19 @@ async function handleWithAIInterno(
       console.log(`ai: resposta da pergunta de filtro — carrossel com ${tri.opcoes.length} modelos sem chamar a IA (chatId=${chatId})`)
       turnosSessao.set(chatId, { n: AI_TURNOS_INICIO, at: Date.now() })
       await sendAiOptions(chatId, { pergunta: tri.pergunta, opcoes: tri.opcoes.map((o) => ({ titulo: o.titulo, descricao: o.descricao, valor: o.produto, produto: o.produto })) })
+      return
+    }
+  }
+  {
+    const materiais = materiaisDaFolha(userText)
+    if (materiais) {
+      console.log(`ai: adesivo pela ${FOLHA_ADESIVO} — foto e ${materiais.length} materiais sem chamar a IA (chatId=${chatId})`)
+      turnosSessao.set(chatId, { n: AI_TURNOS_INICIO, at: Date.now() })
+      await enviarFotoProduto(chatId, FOLHA_ADESIVO)
+      await sendAiOptions(chatId, {
+        pergunta: 'Pra esse uso, indico estes materiais. O formato (redondo, quadrado ou no contorno da arte) sai do corte, do jeito que você quiser. Qual material você prefere?',
+        opcoes: materiais,
+      })
       return
     }
   }
@@ -7002,6 +7153,7 @@ async function handleWithAIInterno(
 
       if (toolUses.length === 0) {
         replyText = cortada ? semFraseCortada(textOf(response.content)) : textOf(response.content)
+        replyText = semPrecoAntesDoResumo(chatId, replyText, userText)
         const colchetes = opcoesEntreColchetes(replyText)
         if (colchetes) {
           console.log(`ai: opções entre colchetes viraram lista sem nova chamada (chatId=${chatId})`)
@@ -7056,7 +7208,7 @@ async function handleWithAIInterno(
           if (valor) pendingOrder.set(chatId, { valor, at: Date.now() })
         }
         const escolha = pedeEscolhaEmTexto(replyText)
-        const lista = escolha ? (opcoesEmLista(replyText) ?? opcoesNaPergunta(replyText)) : null
+        const lista = (escolha ? (opcoesEmLista(replyText) ?? opcoesNaPergunta(replyText)) : null) ?? opcoesDepoisDaPergunta(replyText)
         if (!lista && (await enviarComPerguntaPadrao(chatId, replyText, citar()))) return
         if (lista) {
           console.log(`ai: lista em texto virou botões sem nova chamada (chatId=${chatId})`)
