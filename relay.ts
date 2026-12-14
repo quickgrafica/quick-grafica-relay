@@ -9060,6 +9060,10 @@ const SITUACOES_PEDIDO: Record<string, string> = {
   '13': 'Rejeitado',
 }
 const AVISOS_CLIENTE_ATIVOS = false
+// 14/12: consulta de pedidos no site em espera, a pedido do dono. Com false,
+// "Acompanhar pedido" volta a passar o número para a equipe e a checagem
+// de hora em hora não roda.
+const CONSULTA_PEDIDOS_SITE = false
 const SIT_PRONTO = new Set(['5'])
 const SIT_TRANSPORTE = new Set(['10'])
 const SIT_FINALIZADO = new Set(['6', '11'])
@@ -9294,6 +9298,7 @@ function horaDeVerificarPedidos(agora = new Date()): boolean {
 // only when the order's customer phone is this same WhatsApp; anything else
 // goes to the team, without saying whether the number exists.
 async function responderAcompanhamento(chatId: string, texto: string): Promise<boolean> {
+  if (!CONSULTA_PEDIDOS_SITE) return false
   const num = texto.match(/\b(\d{3,8})\b/)?.[1]
   if (!num || !raizApiSite()) return false
   try {
@@ -9453,7 +9458,9 @@ serve({ fetch: app.fetch, port: PORT }, (info) => {
   // lands, and keeps answering if it never does.
   void refreshCatalogFromApi()
   setInterval(() => void refreshCatalogFromApi(), CATALOG_REFRESH_MS)
-  setTimeout(() => void verificarPedidos(), 60 * 1000)
-  setInterval(() => { if (horaDeVerificarPedidos()) void verificarPedidos() }, 60 * 60 * 1000)
+  if (CONSULTA_PEDIDOS_SITE) {
+    setTimeout(() => void verificarPedidos(), 60 * 1000)
+    setInterval(() => { if (horaDeVerificarPedidos()) void verificarPedidos() }, 60 * 60 * 1000)
+  }
   setInterval(() => void verificarRetomadas().catch((err) => console.error('retomada:', err)), 10 * 60 * 1000)
 })
