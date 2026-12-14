@@ -1142,6 +1142,86 @@ function m2Products(): Array<{ e: CatalogEntry; p: ApiProduct; cfg: M2Config }> 
 // Picks the m² product the model named. Tolerant of wording ("banner
 // personalizado", "lona backdrop"), but never guesses between two equally
 // good matches — it lists them instead.
+// 14/12 16h27: a magazine the site doesn't have (other page count, other cover
+// paper), up to 30 copies, is priced from loose couchê sheets: the closed size
+// takes the sheet twice its size (21x30 → A3, 15x21 → A4), each folded sheet
+// is 4 pages, and each magazine adds R$ 8,00 (fold R$ 3,00 + staple and trim
+// R$ 5,00). The sheet price follows the site's tier for the total sheets.
+function faixasDoCorpo(body: string): Array<{ min: number; max: number; price: number; perUnit: boolean }> {
+  const line = body.split('\n').find((l) => l.includes('Preço por quantidade')) ?? ''
+  const out: Array<{ min: number; max: number; price: number; perUnit: boolean }> = []
+  for (const m of line.matchAll(/(\d+)(?:\s*-\s*(\d+)|(\+))?un:\s*R\$\s*([\d.,]+)(\/un)?/g)) {
+    const min = Number(m[1])
+    const max = m[2] ? Number(m[2]) : m[3] ? Number.MAX_SAFE_INTEGER : min
+    out.push({ min, max, price: parseBRL(m[4]), perUnit: !!m[5] })
+  }
+  return out
+}
+function folhaAvulsaCouche(folha: 'A3' | 'A4', gramas: number, cores: '4x4' | '4x0'): CatalogEntry | undefined {
+  const fontes = [CATALOG_ENTRIES, STATIC_ENTRIES]
+  for (const lista of fontes) {
+    const e = lista.find((x) =>
+      /folhas? avulsas?/i.test(x.heading) && /couch/i.test(x.heading) &&
+      new RegExp(`Formato:\\s*${folha}\\b`, 'i').test(x.body) &&
+      new RegExp(`Couch[eê]\\s*${gramas}\\s*g`, 'i').test(x.body) &&
+      new RegExp(`Impress[aã]o:\\s*${cores}`, 'i').test(x.body))
+    if (e) return e
+  }
+  return undefined
+}
+function precoFolha(e: CatalogEntry, folhas: number): number {
+  const faixas = faixasDoCorpo(e.body).filter((f) => f.perUnit && f.min <= folhas && folhas <= f.max)
+  // The 4x4 table mixes two series (30-75 R$ 5,90 next to 30-50 R$ 9,25);
+  // the low one is cheaper than front-only, a likely data error. Take the
+  // higher one (picked on 14/12 17h12: R$ 9,25).
+  if (!faixas.length) {
+    const acima = faixasDoCorpo(e.body).filter((f) => f.perUnit && f.min <= folhas).sort((a, b) => b.min - a.min)
+    return acima[0]?.price ?? NaN
+  }
+  return Math.max(...faixas.map((f) => f.price))
+}
+function calcularRevistaFolha(larguraCm: number, alturaCm: number, paginas: number, quantidade: number, gramasMiolo: number, gramasCapa: number | undefined, cores: string): string {
+  if (!(quantidade > 0) || !(paginas > 0)) return 'Faltam páginas ou quantidade. Pergunte ao cliente antes de calcular.'
+  if (quantidade > 30) {
+    return 'Acima de 30 revistas a Quick terceiriza. Não calcule por folha avulsa: diga que vai passar para o atendente fazer o orçamento e use chamar_equipe.'
+  }
+  const [menor, maior] = [Math.min(larguraCm, alturaCm), Math.max(larguraCm, alturaCm)]
+  let folha: 'A3' | 'A4'
+  if (menor <= 21.5 && maior <= 30.5 && menor > 15.5) folha = 'A3'
+  else if (menor <= 15.5 && maior <= 21.5) folha = 'A4'
+  else return `O formato ${larguraCm}x${alturaCm}cm fechado não cabe em folha A3 dobrada. Passe para o atendente com chamar_equipe.`
+  // Magazines are always printed front and back (14/12 16h41).
+  const cor: '4x4' = '4x4'
+  void cores
+  const folhasPorRevista = Math.ceil(paginas / 4)
+  const capaSeparada = gramasCapa && gramasCapa !== gramasMiolo ? 1 : 0
+  const folhasMiolo = (folhasPorRevista - capaSeparada) * quantidade
+  const folhasCapa = capaSeparada * quantidade
+  const eMiolo = folhaAvulsaCouche(folha, gramasMiolo, cor)
+  const eCapa = capaSeparada ? folhaAvulsaCouche(folha, gramasCapa!, cor) : undefined
+  if (!eMiolo || (capaSeparada && !eCapa)) {
+    return `Não achei folha avulsa ${folha} couchê ${!eMiolo ? gramasMiolo : gramasCapa}g ${cor} no site. Passe para o atendente com chamar_equipe.`
+  }
+  const totalFolhas = folhasMiolo + folhasCapa
+  const pMiolo = precoFolha(eMiolo, totalFolhas)
+  const pCapa = eCapa ? precoFolha(eCapa, totalFolhas) : 0
+  if (!Number.isFinite(pMiolo) || !Number.isFinite(pCapa)) return 'Não consegui ler o preço da folha avulsa. Passe para o atendente com chamar_equipe.'
+  const acabamento = quantidade * 8
+  const total = folhasMiolo * pMiolo + folhasCapa * pCapa + acabamento
+  const paginasFinais = folhasPorRevista * 4
+  console.log(`revista-folha: ${quantidade} × ${paginasFinais}p ${folha} ${gramasMiolo}g${capaSeparada ? ` capa ${gramasCapa}g` : ''} ${cor} — ${totalFolhas} folhas — ${brl(total)}`)
+  return [
+    `REVISTA POR FOLHA AVULSA (base de cálculo rápida, valor negociável):`,
+    `- ${quantidade} revista(s) de ${paginasFinais} páginas, ${larguraCm}x${alturaCm}cm fechada, ${cor}, montada em folha ${folha} dobrada (4 páginas por folha).`,
+    paginasFinais !== paginas ? `- ${paginas} páginas não fecham em múltiplo de 4: ficam ${paginasFinais}, com ${paginasFinais - paginas} página(s) em branco onde o cliente preferir.` : '',
+    `- Miolo: ${folhasMiolo} folhas couchê ${gramasMiolo}g a ${brl(pMiolo)} = ${brl(folhasMiolo * pMiolo)}.`,
+    capaSeparada ? `- Capa: ${folhasCapa} folhas couchê ${gramasCapa}g a ${brl(pCapa)} = ${brl(folhasCapa * pCapa)}.` : '',
+    `- Dobra (R$ 3,00) e grampo e corte (R$ 5,00): ${quantidade} revista(s) × R$ 8,00 = ${brl(acabamento)}.`,
+    `- TOTAL: ${brl(total)} (${brl(total / quantidade)} por revista).`,
+    `Ao passar o valor, diga que é uma base de cálculo feita rapidamente para agilizar o atendimento e que o valor é negociável.`,
+  ].filter(Boolean).join('\n')
+}
+
 function calcularMetroQuadrado(produto: string, larguraCm: number, alturaCm: number, quantidade: number, opcoes: string[] = []): string {
   const lista = m2Products()
   if (!lista.length) return 'Nenhum produto por m² disponível no catálogo agora. Não estime: diga que a equipe confirma o valor.'
@@ -2856,6 +2936,24 @@ const AI_TOOLS: Anthropic.Messages.Tool[] = [
     },
   },
   {
+    name: 'calcular_revista_folha',
+    description:
+      'Revista que NÃO existe pronta no site (outro número de páginas, capa em outro papel), até 30 unidades: calcula pela folha avulsa couchê (21x30 fechada → A3, 15x21 → A4; 4 páginas por folha, sempre frente e verso; +R$ 3,00 de dobra e R$ 5,00 de grampo e corte por revista). Use sempre nesse caso; nunca calcule de cabeça. Acima de 30 revistas: chamar_equipe.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        largura_cm: { type: 'number', description: 'Largura da revista fechada, em cm.' },
+        altura_cm: { type: 'number', description: 'Altura da revista fechada, em cm.' },
+        paginas: { type: 'number', description: 'Total de páginas, contando capa.' },
+        quantidade: { type: 'number' },
+        gramas_miolo: { type: 'number', description: 'Gramatura do couchê do miolo (90, 115, 150, 170, 250 ou 300).' },
+        gramas_capa: { type: 'number', description: 'Só se a capa for de outra gramatura.' },
+        cores: { type: 'string', description: 'Sempre "4x4": revista é impressa frente e verso.' },
+      },
+      required: ['largura_cm', 'altura_cm', 'paginas', 'quantidade', 'gramas_miolo'],
+    },
+  },
+  {
     name: 'calcular_metro_quadrado',
     description:
       'Preço oficial de produto por m² (Banner Personalizado, Backdrop/Lona, Adesivo m², Tecido, Faixa, Placa PVC e o que a busca mostrar "PREÇO POR m²"), com mínimo por peça e acréscimos. Use sempre; nunca calcule de cabeça.',
@@ -4285,7 +4383,7 @@ const ARTE_RE = /\barte\b/i
 // pergunta foi sobre a arte e ele diz que não tem, o relay anota sozinho.
 // "vocês fazem" e "precisa criar" soltos pegavam "vocês fazem entrega em
 // Contagem?" e "não precisa criar, já tenho" como cliente sem arte.
-const SEM_ARTE = /^\s*(ainda )?n[aã]o( tenho)?( ainda| n[aã]o)?\s*[.!]?\s*$|n[aã]o tenho (a |nenhuma )?arte|(?<!n[aã]o )precis(o|a)(mos)? (criar|fazer)|voc[eê]s (criam|fazem|podem fazer|podem criar) (a |uma )?arte|(criar|fazer) (a|uma) arte/i
+const SEM_ARTE = /^\s*(ainda )?n[aã]o( tenho)?( ainda| n[aã]o)?\s*[.!]?\s*$|\barte (por|a) (criar|fazer)\b|\bsem (a )?arte\b|^\s*ainda n[aã]o tenho\b|n[aã]o tenho (a |nenhuma )?arte|(?<!n[aã]o )precis(o|a)(mos)? (criar|fazer)|voc[eê]s (criam|fazem|podem fazer|podem criar) (a |uma )?arte|(criar|fazer) (a|uma) arte/i
 function registrarSemArte(chatId: string, texto: string, seq: number, pushName?: string): boolean {
   if (!SEM_ARTE.test(texto)) return false
   const ultimaSaida = log.filter((e) => e.chatId === chatId && e.direction === 'out' && (e.seq ?? 0) < seq).pop()
@@ -6282,6 +6380,17 @@ function runAiTool(tu: Anthropic.Messages.ToolUseBlock, chatId: string, pushName
         Number(input.quantidade),
       )
     }
+    if (tu.name === 'calcular_revista_folha') {
+      return calcularRevistaFolha(
+        Number(input.largura_cm),
+        Number(input.altura_cm),
+        Number(input.paginas),
+        Number(input.quantidade),
+        Number(input.gramas_miolo) || 115,
+        Number(input.gramas_capa) || undefined,
+        typeof input.cores === 'string' ? input.cores : '4x4',
+      )
+    }
     if (tu.name === 'calcular_metro_quadrado') {
       return calcularMetroQuadrado(
         typeof input.produto === 'string' ? input.produto : '',
@@ -7066,15 +7175,57 @@ function linksDoPedido(chatId: string, seq: number, resumo: string): Array<{ tit
       if (melhor) escolhidos.add(melhor.t)
     }
   }
-  const medidas = [...resumo.matchAll(/(\d+(?:[.,]\d+)?)\s*x\s*(\d+(?:[.,]\d+)?)/gi)].map((m) => `${m[1]}x${m[2]}`.replace(/,/g, '.'))
+  // 14/12 13h05: the flyer link pointed at the 4x0 variant while the customer
+  // chose 4x4. Each item is matched against its own block of the summary:
+  // size, colours, paper weight and varnish all count.
+  const partes = resumo.split(/\n(?=\*?Item\s*\d)/i).filter((b) => /^\*?Item\s*\d/i.test(b.trim()))
+  const blocos = partes.length ? partes : [resumo]
+  // Word stems, so "Panfletos" in the title meets "Panfleto" in the summary.
+  const palavrasDe = (x: string): string[] =>
+    normalize(x).split(/[^a-z0-9]+/).filter((w) => w.length >= 4 && w !== 'item').map((w) => w.slice(0, 6))
+  const blocoDe = (t: string): string => {
+    const pt = palavrasDe(t)
+    let melhor = { b: resumo, n: -1 }
+    for (const b of blocos) {
+      const pb = new Set(palavrasDe(b.split('\n')[0]))
+      const n = pt.filter((w) => pb.has(w)).length
+      if (n > melhor.n) melhor = { b, n }
+    }
+    return melhor.b
+  }
   const links: Array<{ titulo: string; url: string }> = []
   for (const t of escolhidos) {
+    const bloco = normalize(blocoDe(t))
+    const medidas = [...bloco.matchAll(/(\d+(?:[.,]\d+)?)\s*x\s*(\d+(?:[.,]\d+)?)\s*(cm|mm|m)?/g)]
+      .filter((m) => !/^[14]$/.test(m[1]) || m[3])
+      .map((m) => `${m[1]}x${m[2]}`.replace(/,/g, '.'))
+    const coresQuer = /p\s*&\s*b|preto e branco|4x1/.test(bloco)
+      ? '4x1'
+      : /frente e verso|4x4/.test(bloco)
+        ? '4x4'
+        : /so frente|apenas frente|4x0|frente colorid/.test(bloco)
+          ? '4x0'
+          : ''
+    const gramas = bloco.match(/(\d{2,3})\s*g\b/)?.[1]
+    const verniz = /verniz/.test(bloco) && !/sem verniz/.test(bloco)
     const candidatos = comApi.filter((e) => e.api!.titulo === t)
-    const comMedida = candidatos.find((e) => {
-      const f = normalize(String(e.api!.formato ?? '')).replace(/\s+/g, '').replace(/,/g, '.')
-      return medidas.some((m) => f.includes(m))
-    })
-    const escolhido = comMedida ?? candidatos[0]
+    let escolhido = candidatos[0]
+    let melhorNota = -1
+    for (const e of candidatos) {
+      const a = e.api!
+      const f = normalize(String(a.formato ?? '')).replace(/\s+/g, '').replace(/,/g, '.')
+      const c = normalize(String(a.cores ?? ''))
+      const mat = normalize(`${a.material ?? ''} ${a.revestimento ?? ''} ${a.acabamento ?? ''}`)
+      let nota = 0
+      if (medidas.some((m) => f.includes(m))) nota += 4
+      if (coresQuer && c.includes(coresQuer)) nota += 2
+      if (gramas && new RegExp(`\\b${gramas}\\s*g`).test(mat)) nota += 1
+      if (verniz === (/verniz/.test(mat) && !/sem verniz/.test(mat))) nota += 1
+      if (nota > melhorNota) {
+        melhorNota = nota
+        escolhido = e
+      }
+    }
     const url = escolhido && urlDoProduto(escolhido.api!)
     if (url && !links.some((l) => l.url === url)) links.push({ titulo: t, url })
   }
@@ -7177,7 +7328,7 @@ async function handleWithAI(chatId: string, wamid: string, userText: string, seq
 // Até o resumo (ou até o cliente perguntar o valor), a frase com R$ sai do
 // texto; taxa de entrega e frete ficam, porque fazem parte da escolha.
 const PEDIU_PRECO = /quanto|valor|pre[cç]o|custa|r\$|or[cç]amento|caro|barat/i
-function semPrecoAntesDoResumo(chatId: string, texto: string, userText: string): string {
+function semPrecoAntesDoResumo(chatId: string, texto: string, userText: string, vazioOk = false): string {
   if (!/R\$\s*\d/.test(texto)) return texto
   // Only the real summary carries prices. A bullet list with "R$ 256,00"
   // used to pass (14/12): the customer saw prices item by item.
@@ -7205,7 +7356,7 @@ function semPrecoAntesDoResumo(chatId: string, texto: string, userText: string):
   })
   if (!tirou) return texto
   const novo = linhas.join('\n').replace(/\n{3,}/g, '\n\n').trim()
-  if (!novo) return texto
+  if (!novo) return vazioOk ? '' : texto
   console.log(`ai: valor antes do resumo tirado do texto (${tirou} frase${tirou > 1 ? 's' : ''}) (chatId=${chatId})`)
   return novo
 }
@@ -7258,6 +7409,36 @@ function ajustarOpcoesQuantidade(chatId: string, input: unknown): void {
     if (ficam.length && ficam.length < antes) {
       data.opcoes = ficam
       console.log(`ai: quantidade fixa do site — "Outra quantidade" tirada (chatId=${chatId})`)
+    }
+    // 14/12 16h21: the flyer came with only 200/500/1000. Show every quantity
+    // the site sells for that model, as a list (up to 10).
+    const pedidas = ficam
+      .map((o) => Number((titulo(o).match(/\d[\d.]*/)?.[0] ?? '').replace(/\./g, '')))
+      .filter((n) => n > 0)
+    if (pedidas.length && pedidas.length < 10) {
+      const rec = normalize(recentes)
+      const candidatos = CATALOG_ENTRIES.filter((e) => QTD_FIXA.test(e.heading))
+        .map((e) => {
+          const qtds = faixasDoCorpo(e.body).filter((f) => !f.perUnit).map((f) => f.min)
+          const fmt = normalize(e.body.match(/Formato:\s*([^|\n]+)/)?.[1] ?? '').replace(/cm/g, '').trim()
+          const mat = normalize(e.body.match(/Material:\s*([^|\n]+)/)?.[1] ?? '').match(/\d{2,3}\s*g/)?.[0] ?? ''
+          let nota = 0
+          if (fmt && rec.includes(fmt.split(' ')[0])) nota += 2
+          if (mat && rec.includes(mat.replace(/\s/g, ''))) nota += 1
+          return { qtds, nota }
+        })
+        .filter((c) => c.qtds.length > pedidas.length && pedidas.every((n) => c.qtds.includes(n)))
+        .sort((a, b) => b.nota - a.nota)
+      const melhor = candidatos[0]
+      const empate = candidatos.filter((c) => c.nota === melhor?.nota && c.qtds.join() !== melhor.qtds.join())
+      if (melhor && melhor.nota > 0 && !empate.length) {
+        const lista = melhor.qtds.slice(0, 10).map((n) => ({
+          titulo: `${n.toLocaleString('pt-BR')} unidades`,
+          valor: `${n.toLocaleString('pt-BR')} unidades`,
+        }))
+        data.opcoes = lista
+        console.log(`ai: quantidade fixa — lista com as ${lista.length} quantidades do site (chatId=${chatId})`)
+      }
     }
     return
   }
@@ -7382,6 +7563,22 @@ async function handleWithAIInterno(
       const sent = await sendText(chatId, texto)
       if (sent.ok) {
         console.log(`ai: faixa de quantidade — pergunta o número exato sem chamar a IA (chatId=${chatId})`)
+        return
+      }
+    }
+  }
+  // 14/12 13h05: "Outro produto" opened a second list, whose "Outro" opened
+  // the first list again. Right after a product list, "outro" asks the name.
+  if (/^(quero um outro tipo de produto|outro produto|outro|outros)$/i.test(userText.trim())) {
+    const antes = ultimaSaidaAntes(chatId, seq)
+    if (antes && /pr[oó]ximo item|o que voc[eê] quer fazer|outro produto|qual produto|cart[aã]o de visita/i.test(antes.text)) {
+      novoItemEm.set(chatId, Date.now())
+      const sent = await sendText(
+        chatId,
+        'Qual produto você procura? Me conta o nome, por exemplo revista, caneca, botton, pasta, envelope, ímã ou quadro em canvas. 😊',
+      )
+      if (sent.ok) {
+        console.log(`ai: "outro produto" — pede o nome sem nova lista (chatId=${chatId})`)
         return
       }
     }
@@ -7757,7 +7954,9 @@ async function handleWithAIInterno(
         if (typeof pOpc === 'string' && /^(qual|o que) (voc[eê] )?(prefere|escolhe)\??$/i.test(pOpc.trim()) && qTexto.endsWith('?')) {
           ;(showOptions.input as { pergunta?: string }).pergunta = qTexto
         }
-        const intro = semEnfeite(tirarPerguntaRepetida(textoAntes, typeof pOpc === 'string' ? pOpc : ''))
+        // 14/12 13h05: "fica R$ 1.048,00" went out here, above the art
+        // question, long before the summary.
+        const intro = semEnfeite(semPrecoAntesDoResumo(chatId, tirarPerguntaRepetida(textoAntes, typeof pOpc === 'string' ? pOpc : ''), userText, true))
         if (intro) {
           const sent = await sendText(chatId, intro, citar())
           if (!sent.ok) console.error('ai: send failed:', sent.data)
