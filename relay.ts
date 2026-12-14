@@ -9368,11 +9368,64 @@ async function sondarCodigosSituacao(paginas = 8): Promise<void> {
   }
 }
 
+// 14/12: as mensagens pararam de chegar sem nenhum erro no app da Meta.
+// Esta checagem descobre a conta do WhatsApp pelo próprio token, vê se o app
+// continua inscrito nela e reinscreve se tiver caído. Também registra a
+// situação do número principal. Roda ao iniciar e a cada 30 minutos.
+async function graphGet(path: string): Promise<{ status: number; data: any }> {
+  const sep = path.includes('?') ? '&' : '?'
+  const res = await fetch(`${GRAPH}/${path}${sep}appsecret_proof=${appsecretProof(ACCESS_TOKEN)}`, {
+    headers: { Authorization: `Bearer ${ACCESS_TOKEN}` },
+    signal: AbortSignal.timeout(WA_TIMEOUT_MS),
+  })
+  let data: any = null
+  try {
+    data = await res.json()
+  } catch {}
+  return { status: res.status, data }
+}
+
+async function checarLigacaoMeta(): Promise<void> {
+  try {
+    const dbg = await graphGet(`debug_token?input_token=${encodeURIComponent(ACCESS_TOKEN)}`)
+    const appId = String(dbg.data?.data?.app_id ?? '')
+    const valido = dbg.data?.data?.is_valid
+    const wabas = new Set<string>()
+    for (const sc of dbg.data?.data?.granular_scopes ?? []) {
+      if (String(sc?.scope ?? '').startsWith('whatsapp_business'))
+        for (const id of sc?.target_ids ?? []) wabas.add(String(id))
+    }
+    if (WABA_ID) wabas.add(WABA_ID)
+    console.log(`meta: token ${valido === false ? 'INVÁLIDO' : 'válido'} · app ${appId || '?'} · contas do WhatsApp: ${[...wabas].join(', ') || 'nenhuma'}`)
+    if (!WABA_ID && wabas.size === 1) {
+      WABA_ID = [...wabas][0]
+      garantirModelosPedido(WABA_ID)
+    }
+    for (const waba of wabas) {
+      const r = await wabaSubscribedApps(waba, 'GET')
+      const apps: any[] = (r.data as any)?.data ?? []
+      const ids = apps.map((a) => String(a?.whatsapp_business_api_data?.id ?? a?.id ?? ''))
+      const nomes = apps.map((a) => String(a?.whatsapp_business_api_data?.name ?? a?.name ?? '?'))
+      console.log(`meta: conta ${waba} · apps inscritos (${r.status}): ${nomes.join(', ') || 'nenhum'}`)
+      if (r.status === 200 && appId && !ids.includes(appId)) {
+        const sub = await wabaSubscribedApps(waba, 'POST')
+        console.log(`meta: conta ${waba} · app não estava inscrito, reinscrevendo → ${sub.status} ${JSON.stringify(sub.data)}`)
+      }
+    }
+    const num = await graphGet(`${PHONE_NUMBER_ID}?fields=status,quality_rating,name_status,code_verification_status,platform_type`)
+    console.log(`meta: número principal (${num.status}) → ${JSON.stringify(num.data)}`)
+  } catch (err) {
+    console.error('meta: não consegui checar a ligação:', (err as Error).message)
+  }
+}
+
 serve({ fetch: app.fetch, port: PORT }, (info) => {
   console.log(`whatsapp relay listening on :${info.port}`)
   if (EQUIPE_WHATSAPP && WABA_ID) void statusModeloAviso(WABA_ID)
   if (WABA_ID) garantirModelosPedido(WABA_ID)
   if (WABA_ID) void garantirFichaCadastro(WABA_ID)
+  void checarLigacaoMeta()
+  setInterval(() => void checarLigacaoMeta(), 30 * 60 * 1000)
   // Load the live catalog after the port is open, so a slow or failing API
   // never delays or blocks startup — the static snapshot answers until it
   // lands, and keeps answering if it never does.
