@@ -3223,6 +3223,21 @@ interface ClienteInfo {
   // what the ad said, so the assistant starts on that product instead of
   // asking "o que você procura?" to someone who just told us with a click.
   anuncio?: AnuncioInfo
+  // The customer's own registration form (WhatsApp Flow), sent at the end of
+  // the first closed order. Kept only here and sent to the team's number.
+  ficha?: FichaCadastro
+  fichaEnviadaEm?: number
+}
+
+interface FichaCadastro {
+  nome: string
+  empresa?: string
+  documento: string
+  telefone: string
+  email: string
+  endereco: string
+  cep: string
+  em: number
 }
 
 interface AnuncioInfo {
@@ -3270,6 +3285,8 @@ try {
             : [],
           ctwaClid: typeof (c as Record<string, unknown>).ctwaClid === 'string' ? (c as Record<string, unknown>).ctwaClid as string : undefined,
           anuncio: lerAnuncio((c as Record<string, unknown>).anuncio),
+          ficha: lerFicha((c as Record<string, unknown>).ficha),
+          fichaEnviadaEm: typeof (c as Record<string, unknown>).fichaEnviadaEm === 'number' ? (c as Record<string, unknown>).fichaEnviadaEm as number : undefined,
         }
       }
     }
@@ -3289,6 +3306,26 @@ function saveClientes(): void {
   } catch (err) {
     console.error('clientes: failed to persist clientes.json:', err)
   }
+}
+
+function lerFicha(v: unknown): FichaCadastro | undefined {
+  if (!v || typeof v !== 'object') return undefined
+  const f = v as Record<string, unknown>
+  const str = (x: unknown) => (typeof x === 'string' && x.trim() ? x.trim().slice(0, 200) : '')
+  const ficha: FichaCadastro = {
+    nome: str(f.nome),
+    empresa: str(f.empresa) || undefined,
+    documento: str(f.documento),
+    telefone: str(f.telefone),
+    email: str(f.email),
+    endereco: str(f.endereco),
+    cep: str(f.cep),
+    em: Number(f.em) || Date.now(),
+  }
+  return ficha.nome || ficha.documento || ficha.email ? ficha : undefined
+}
+function fichaCompleta(f: FichaCadastro | undefined): boolean {
+  return !!f && !!(f.nome && f.documento && f.telefone && f.email && f.endereco && f.cep)
 }
 
 function lerAnuncio(v: unknown): AnuncioInfo | undefined {
@@ -4409,6 +4446,171 @@ async function statusModeloAviso(waba: string, forcar = false, def: ModeloAviso 
   return guardar(status)
 }
 
+// --- Ficha de cadastro (WhatsApp Flow), 14/12 ---
+// Asked by the owner: at the end of the first closed order, a customer whose
+// registration is missing or incomplete gets a native WhatsApp form (nome,
+// empresa, CPF/CNPJ, telefone, e-mail, endereço, CEP). The relay creates and
+// publishes the Flow in the WhatsApp account itself, like the team template.
+// The form is static (no endpoint): the answers come back in the webhook as
+// an nfm_reply. No model call anywhere in this path.
+const FICHA_FLOW_NOME = 'quick_ficha_cadastro_v1'
+const FICHA_REENVIO_MS = 30 * 24 * 60 * 60 * 1000
+const FICHA_FLOW_JSON = {
+  version: '6.0',
+  screens: [
+    {
+      id: 'CADASTRO',
+      title: 'Ficha de cadastro',
+      terminal: true,
+      success: true,
+      data: {
+        nome: { type: 'string', __example__: 'Maria Souza' },
+        telefone: { type: 'string', __example__: '31999990000' },
+      },
+      layout: {
+        type: 'SingleColumnLayout',
+        children: [
+          { type: 'TextBody', text: 'Preencha seus dados pra agilizar seus pedidos com a Quick Gráfica.' },
+          { type: 'TextInput', name: 'nome', label: 'Nome completo', 'input-type': 'text', required: true, 'init-value': '${data.nome}' },
+          { type: 'TextInput', name: 'empresa', label: 'Empresa (se tiver)', 'input-type': 'text', required: false },
+          { type: 'TextInput', name: 'documento', label: 'CPF ou CNPJ', 'input-type': 'text', required: true, 'helper-text': 'Só os números' },
+          { type: 'TextInput', name: 'telefone', label: 'Telefone', 'input-type': 'phone', required: true, 'init-value': '${data.telefone}' },
+          { type: 'TextInput', name: 'email', label: 'E-mail', 'input-type': 'email', required: true },
+          { type: 'TextInput', name: 'endereco', label: 'Endereço', 'input-type': 'text', required: true, 'helper-text': 'Rua, número, bairro e cidade' },
+          { type: 'TextInput', name: 'cep', label: 'CEP', 'input-type': 'text', required: true },
+          {
+            type: 'Footer',
+            label: 'Enviar ficha',
+            'on-click-action': {
+              name: 'complete',
+              payload: {
+                nome: '${form.nome}',
+                empresa: '${form.empresa}',
+                documento: '${form.documento}',
+                telefone: '${form.telefone}',
+                email: '${form.email}',
+                endereco: '${form.endereco}',
+                cep: '${form.cep}',
+              },
+            },
+          },
+        ],
+      },
+    },
+  ],
+}
+let fichaFlow: { id: string; status: string; at: number } | undefined
+
+async function garantirFichaCadastro(waba: string): Promise<{ id: string; status: string } | undefined> {
+  if (fichaFlow && (fichaFlow.status === 'PUBLISHED' || Date.now() - fichaFlow.at < 10 * 60 * 1000)) return fichaFlow
+  const lista = await graphWaba(waba, '/flows?fields=id,name,status')
+  if (!lista.ok) {
+    console.error('ficha: não consegui consultar os fluxos da conta:', JSON.stringify(lista.data).slice(0, 400))
+    return undefined
+  }
+  const achado = ((lista.data as { data?: Array<{ id: string; name: string; status: string }> }).data ?? []).find((f) => f.name === FICHA_FLOW_NOME)
+  if (achado) {
+    if (achado.status === 'DRAFT') {
+      const pub = await graphWaba(achado.id, '/publish', { method: 'POST', body: {} })
+      if (pub.ok) achado.status = 'PUBLISHED'
+      else console.error('ficha: Meta recusou publicar a ficha:', JSON.stringify(pub.data).slice(0, 400))
+    }
+    fichaFlow = { id: achado.id, status: achado.status, at: Date.now() }
+    console.log(`ficha: fluxo "${FICHA_FLOW_NOME}" na conta — status ${achado.status}`)
+    return fichaFlow
+  }
+  const criado = await graphWaba(waba, '/flows', {
+    method: 'POST',
+    body: { name: FICHA_FLOW_NOME, categories: ['SIGN_UP'], flow_json: JSON.stringify(FICHA_FLOW_JSON), publish: true },
+  })
+  if (!criado.ok) {
+    console.error('ficha: Meta recusou criar a ficha:', JSON.stringify(criado.data).slice(0, 600))
+    fichaFlow = { id: '', status: 'ERRO', at: Date.now() }
+    return undefined
+  }
+  const d = criado.data as { id?: string; validation_errors?: unknown[] }
+  if (d.validation_errors?.length) console.error('ficha: avisos da Meta ao criar:', JSON.stringify(d.validation_errors).slice(0, 600))
+  fichaFlow = { id: d.id ?? '', status: d.validation_errors?.length ? 'DRAFT' : 'PUBLISHED', at: Date.now() }
+  console.log(`ficha: fluxo "${FICHA_FLOW_NOME}" criado na conta ${waba} — ${fichaFlow.status}`)
+  return fichaFlow
+}
+
+// After an order closes: send the form once (again only after 30 days) to a
+// customer whose registration is missing or incomplete.
+async function talvezEnviarFicha(chatId: string): Promise<void> {
+  const cliente = clientes[chatId]
+  if (!cliente || fichaCompleta(cliente.ficha)) return
+  if (cliente.fichaEnviadaEm && Date.now() - cliente.fichaEnviadaEm < FICHA_REENVIO_MS) return
+  const waba = wabaPorNumero.get(splitChat(chatId).phoneId) || WABA_ID
+  const flow = waba ? await garantirFichaCadastro(waba) : undefined
+  if (!flow?.id || flow.status !== 'PUBLISHED') {
+    console.error(`ficha: não enviada (fluxo ${flow?.status ?? 'indisponível'}) chatId=${chatId}`)
+    return
+  }
+  const texto = cliente.ficha
+    ? 'Pra agilizar os próximos pedidos, falta completar alguns dados do seu cadastro. É rapidinho 🙂'
+    : 'Vi que você ainda não tem cadastro com a gente. Segue a ficha pra agilizar o processo 🙂'
+  const msgBody: Record<string, unknown> = {
+    messaging_product: 'whatsapp',
+    to: chatId,
+    type: 'interactive',
+    interactive: {
+      type: 'flow',
+      body: { text: texto },
+      action: {
+        name: 'flow',
+        parameters: {
+          flow_message_version: '3',
+          flow_id: flow.id,
+          flow_token: `cadastro|${Date.now()}`,
+          flow_cta: 'Preencher ficha',
+          flow_action: 'navigate',
+          flow_action_payload: {
+            screen: 'CADASTRO',
+            data: { nome: cliente.ficha?.nome || cliente.nome || '', telefone: cliente.ficha?.telefone || splitChat(chatId).to },
+          },
+        },
+      },
+    },
+  }
+  const r = await waApi('/messages', msgBody)
+  if (r.ok) {
+    cliente.fichaEnviadaEm = Date.now()
+    saveClientes()
+    logMessage({ direction: 'out', chatId, text: `${texto}\n[Preencher ficha]`, timestamp: Date.now() })
+    console.log(`ficha: enviada (chatId=${chatId})`)
+  } else console.error('ficha: Meta recusou enviar a ficha:', JSON.stringify(r.data).slice(0, 400))
+}
+
+async function receberFicha(chatId: string, responseJson: string | undefined, replyTo?: string, pushName?: string): Promise<void> {
+  let dados: Record<string, unknown> = {}
+  try {
+    dados = JSON.parse(responseJson ?? '{}') as Record<string, unknown>
+  } catch {
+    console.error(`ficha: resposta ilegível (chatId=${chatId})`)
+  }
+  const ficha = lerFicha({ ...dados, em: Date.now() })
+  const cliente = clientes[chatId] ?? tocarCliente(chatId, pushName)
+  if (!ficha) {
+    await sendText(chatId, 'Não consegui ler a sua ficha 😕 Pode me mandar os dados por aqui mesmo?', replyTo)
+    return
+  }
+  cliente.ficha = ficha
+  if (ficha.nome) cliente.nome = ficha.nome
+  saveClientes()
+  console.log(`ficha: recebida — ${fichaCompleta(ficha) ? 'completa' : 'incompleta'} (chatId=${chatId})`)
+  await sendText(chatId, 'Recebi sua ficha, obrigada! 🙂 Seu cadastro já está com a nossa equipe.', replyTo)
+  const partes = [
+    `📋 FICHA DE CADASTRO: ${ficha.nome}`,
+    ficha.empresa ? `empresa ${ficha.empresa}` : '',
+    `CPF/CNPJ ${ficha.documento}`,
+    `tel ${ficha.telefone}`,
+    `e-mail ${ficha.email}`,
+    `${ficha.endereco}, CEP ${ficha.cep}`,
+  ].filter(Boolean)
+  void avisarEquipe(chatId, pushName, partes.join(' · '), 'cadastro')
+}
+
 // A template parameter cannot carry line breaks, tabs or long runs of spaces.
 function paramModelo(s: string): string {
   return s.replace(/[\n\t]+/g, ' ').replace(/ {2,}/g, ' ').trim().slice(0, 200) || '-'
@@ -4436,7 +4638,8 @@ async function avisarEquipe(chatId: string, pushName?: string, motivo?: string, 
     return
   }
   ultimoAviso.set(chaveAviso, Date.now())
-  agendarLembreteEquipe(chatId, setor === 'pedido-fechado' ? 'pedido' : 'atendimento')
+  // A registration form needs no reply from the team, so no reminder.
+  if (setor !== 'cadastro') agendarLembreteEquipe(chatId, setor === 'pedido-fechado' ? 'pedido' : 'atendimento')
 
   const { to, phoneId } = splitChat(chatId)
   const nome = clientes[chatId]?.nome || pushName || 'não informado'
@@ -4520,6 +4723,9 @@ function partesDoAviso(
   if (/^✅\s*PEDIDO FECHADO/i.test(m)) {
     titulo = 'Pedido fechado ✅'
     m = m.replace(/^✅\s*PEDIDO FECHADO:?\s*/i, '').replace(/^\(valor na conversa\)$/i, 'valor na conversa')
+  } else if (/^📋/.test(m)) {
+    titulo = 'Ficha de cadastro recebida 📋'
+    m = m.replace(/^📋\s*FICHA DE CADASTRO:?\s*/i, '')
   } else if (/^📦/.test(m)) {
     titulo = 'Cliente quer acompanhar um pedido 📦'
     m = m.replace(/^📦\s*(Acompanhar pedido:?)?\s*/i, '')
@@ -4738,6 +4944,7 @@ async function handleWizardTap(chatId: string, id: string, replyTo?: string, pus
       novoItemEm.delete(chatId)
       negociacaoPix.delete(chatId)
       inicioItemEm.delete(chatId)
+      await talvezEnviarFicha(chatId)
       return
     }
     if (id.startsWith('wiz|opt|')) {
@@ -7074,6 +7281,7 @@ interface WaMessage {
     type: string
     button_reply?: { id: string; title: string }
     list_reply?: { id: string; title: string; description?: string }
+    nfm_reply?: { name?: string; body?: string; response_json?: string }
   }
   // Referral data from Click-to-WhatsApp ads
   referral?: WaReferral & { source_id?: string }
@@ -7281,7 +7489,7 @@ function parseMessages(payload: WaWebhookPayload): Promise<void>[] {
           case 'interactive': {
             const reply = msg.interactive?.button_reply ?? msg.interactive?.list_reply
             enqueue({ ...base, text: reply?.title })
-            logText = reply?.title ? `[menu] ${reply.title}` : '[menu]'
+            logText = msg.interactive?.type === 'nfm_reply' ? '[ficha de cadastro preenchida]' : reply?.title ? `[menu] ${reply.title}` : '[menu]'
             break
           }
           case 'button': {
@@ -7334,6 +7542,9 @@ function parseMessages(payload: WaWebhookPayload): Promise<void>[] {
             const wizId = msg.interactive?.button_reply?.id ?? msg.interactive?.list_reply?.id
             if (wizId?.startsWith('wiz|')) {
               pending.push(enqueueForChat(chatId, () => handleWizardTap(chatId, wizId, msg.id, pushName)))
+            } else if (msg.interactive?.type === 'nfm_reply' && /"flow_token"\s*:\s*"cadastro\|/.test(msg.interactive.nfm_reply?.response_json ?? '')) {
+              const resposta = msg.interactive.nfm_reply?.response_json
+              pending.push(enqueueForChat(chatId, () => receberFicha(chatId, resposta, msg.id, pushName)))
             } else {
               // Any other interactive reply — a WhatsApp Flow (nfm_reply), or a
               // subtype Meta adds later. This used to be dropped on the floor,
@@ -8620,6 +8831,7 @@ process.on('SIGINT', () => shutdown('SIGINT'))
 serve({ fetch: app.fetch, port: PORT }, (info) => {
   console.log(`whatsapp relay listening on :${info.port}`)
   if (EQUIPE_WHATSAPP && WABA_ID) void statusModeloAviso(WABA_ID)
+  if (WABA_ID) void garantirFichaCadastro(WABA_ID)
   // Load the live catalog after the port is open, so a slow or failing API
   // never delays or blocks startup — the static snapshot answers until it
   // lands, and keeps answering if it never does.
