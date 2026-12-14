@@ -4425,6 +4425,26 @@ const MODELO_AVISO_V2: ModeloAviso = {
   exemplo: ['Pedido fechado ✅', 'Maria Silva', '(31) 99999-0000', '1000 cartões de visita · R$ 198,00', 'Pix', 'criação de arte', 'https://wa.me/5531999990000'],
 }
 
+// 14/12: avisos ao cliente quando o pedido muda no site. O usuário aprovou
+// criar só estes dois por enquanto (retirada e entrega); o de feedback fica
+// para depois. Criados como UTILITY na conta; nada vai para cliente enquanto
+// AVISOS_CLIENTE_ATIVOS = false.
+const MODELO_PEDIDO_RETIRADA: ModeloAviso = {
+  nome: 'pedido_pronto_retirada',
+  texto:
+    'Oi, {{1}}! Seu pedido nº {{2}} já está disponível para retirada na Quick Gráfica. ' +
+    'Atendemos de segunda a sexta, das 8h30 às 18h30.',
+  exemplo: ['Maria', '7192'],
+}
+const MODELO_PEDIDO_ENTREGA: ModeloAviso = {
+  nome: 'pedido_saiu_entrega',
+  texto:
+    'Oi, {{1}}! Seu pedido nº {{2}} da Quick Gráfica saiu para entrega por {{3}}. ' +
+    // A Meta recusa modelo que termina com variável (erro 2388299).
+    'Qualquer dúvida, é só responder esta mensagem.',
+  exemplo: ['Maria', '7178', 'Correios - PAC'],
+}
+
 async function statusModeloAviso(waba: string, forcar = false, def: ModeloAviso = MODELO_AVISO_V1): Promise<{ status: string; motivo?: string }> {
   if (!waba) return { status: 'SEM_WABA', motivo: 'conta do WhatsApp (WABA) ainda desconhecida' }
   const chaveCache = def === MODELO_AVISO_V1 ? waba : `${waba}|${def.nome}`
@@ -9337,6 +9357,13 @@ async function sondarCodigosSituacao(paginas = 8): Promise<void> {
 serve({ fetch: app.fetch, port: PORT }, (info) => {
   console.log(`whatsapp relay listening on :${info.port}`)
   if (EQUIPE_WHATSAPP && WABA_ID) void statusModeloAviso(WABA_ID)
+  if (WABA_ID) {
+    for (const def of [MODELO_PEDIDO_RETIRADA, MODELO_PEDIDO_ENTREGA]) {
+      void statusModeloAviso(WABA_ID, false, def).then((r) =>
+        console.log(`avisos-pedido: modelo "${def.nome}" — ${r.status}${r.motivo ? ` (${r.motivo})` : ''}`),
+      )
+    }
+  }
   if (WABA_ID) void garantirFichaCadastro(WABA_ID)
   // Load the live catalog after the port is open, so a slow or failing API
   // never delays or blocks startup — the static snapshot answers until it
