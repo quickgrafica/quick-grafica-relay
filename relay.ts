@@ -5064,7 +5064,10 @@ async function talvezEnviarFicha(chatId: string, modoOuPedido: ModoFicha | boole
     cliente.fichaEnviadaEm = Date.now()
     cliente.fichaEnviadaV = FICHA_FLOW_NOME
     saveClientes()
-    logMessage({ direction: 'out', chatId, text: `${texto}\n[Preencher ficha]`, timestamp: Date.now() })
+    // 15/12 12h36: sem o id, o eco desta mensagem parecia a equipe respondendo
+    // pelo app e pausou a Sophia logo antes do cliente escolher o pagamento.
+    const wamid = (r.data as { messages?: Array<{ id: string }> }).messages?.[0]?.id
+    logMessage({ direction: 'out', chatId, text: `${texto}\n[Preencher ficha]`, timestamp: Date.now(), wamid })
     console.log(`ficha: enviada (chatId=${chatId})`)
     return true
   }
@@ -5312,7 +5315,8 @@ async function enviarFichaArte(chatId: string): Promise<boolean> {
     return false
   }
   fichaArteEnviada.set(chatId, Date.now())
-  logMessage({ direction: 'out', chatId, text: `${texto}\n[Preencher ficha da arte]`, timestamp: Date.now() })
+  const wamid = (r.data as { messages?: Array<{ id: string }> }).messages?.[0]?.id
+  logMessage({ direction: 'out', chatId, text: `${texto}\n[Preencher ficha da arte]`, timestamp: Date.now(), wamid })
   console.log(`ficha-arte: enviada (chatId=${chatId})`)
   return true
 }
