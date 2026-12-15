@@ -3458,6 +3458,8 @@ function sophiaPausada(chatId: string): boolean {
 
 interface ClienteInfo {
   nome?: string
+  // 15/12: o nome que o próprio cliente disse quando a Sophia perguntou.
+  nomeDito?: string
   primeiraInteracao: number
   ultimaInteracao: number
   totalConversas: number
@@ -3532,6 +3534,7 @@ try {
       if (typeof c.primeiraInteracao === 'number' && typeof c.ultimaInteracao === 'number') {
         clientes[chatId] = {
           nome: typeof c.nome === 'string' ? c.nome : undefined,
+          nomeDito: typeof c.nomeDito === 'string' ? c.nomeDito : undefined,
           primeiraInteracao: c.primeiraInteracao,
           ultimaInteracao: c.ultimaInteracao,
           totalConversas: typeof c.totalConversas === 'number' ? c.totalConversas : 1,
@@ -4529,7 +4532,18 @@ function linhaRecessoCliente(agora = new Date()): string | undefined {
 // 15/12 (pedido do dono): dúvida, boleto, prazo, orçamento sem preço, tudo
 // fica anotado e vai num relatório só no fim. Na hora, só quem pediu pessoa,
 // reclamou, cancelou ou quer saber de um pedido já feito.
-const AVISO_IMEDIATO = /pessoa|atendente|falar com|status|reclama|cancel/i
+const AVISO_IMEDIATO = /pessoa|atendente|humano|falar com|conversar com|status|reclama|cancel/i
+// 15/12 16h: o texto pronto do anúncio termina com "Gostaria de conversar com
+// alguém" — não é pedido de atendente, é o cliente chegando pelo anúncio.
+function semFraseDoAnuncio(texto: string): string {
+  return /tenho interesse/i.test(texto) ? texto.replace(/[.!]?\s*gostaria de conversar com algu[eé]m[.!]?\s*$/i, '') : texto
+}
+// O fim do pedido: aí, o que ficou anotado sem preço vai pro atendente.
+const FIM_DO_PEDIDO = /s[oó] isso|nada mais|mais nada|aguardo|pode (passar|mandar|fechar|encaminhar)|\bfecha(r)?\b/i
+function mensagensDoCliente(chatId: string, horas = 12): string[] {
+  const desde = Date.now() - horas * 60 * 60 * 1000
+  return log.filter((e) => e.chatId === chatId && e.direction === 'in' && e.timestamp >= desde).map((e) => e.text)
+}
 // O que fica pra equipe confirmar vai junto no aviso do pedido fechado. Se o
 // cliente some sem fechar, sai um aviso "orçamento em aberto" depois de
 // PENDENCIAS_ESPERA_MS sem ele escrever. Guardado em disco (14/12: um deploy
@@ -4733,7 +4747,7 @@ async function enviarLembreteEquipe(chatId: string, tipo: 'pedido' | 'atendiment
   // O cliente já recebeu o botão pro WhatsApp do atendente: "te respondem por
   // aqui" contradiria o que a Sophia acabou de dizer.
   if ((linkAtendenteEm.get(chatId) ?? 0) >= desde) return
-  const nome = primeiroNome(clientes[chatId]?.nome)
+  const nome = nomeDoCliente(chatId)
   const oi = nome ? `${nome}, ` : ''
   const texto = !horarioDeAtendimento()
     ? emRecesso()
@@ -5653,7 +5667,9 @@ async function enviarLinkAposAviso(chatId: string, tipo: TipoLink, pushName?: st
   const acompanhar =
     tipo === 'acompanhar'
       ? 'Pra acompanhar com a nossa atendente, é só tocar no botão abaixo.'
-      : 'Se quiser acompanhar o seu pedido com a nossa atendente, é só tocar no botão abaixo.'
+      : tipo === 'pedido'
+        ? 'Se quiser acompanhar o seu pedido com a nossa atendente, é só tocar no botão abaixo.'
+        : 'Pra falar direto com a nossa atendente, é só tocar no botão abaixo.'
   const foi = await enviarBotaoAtendente(
     chatId,
     `${abre}\n\n${acompanhar} Se precisar de mais alguma coisa, estou à disposição.\n\nMuito obrigada! 😊`,
@@ -5753,7 +5769,7 @@ async function verificarLembreteRapido(): Promise<void> {
     for (let i = idx; i >= 0; i--) if (log[i].chatId === chatId && log[i].direction === 'in') { ultimoIn = i; break }
     if (ultimoIn < 0 || DESISTIU.test(log[ultimoIn].text)) continue
     if (log.slice(ultimoIn).some((e) => e.chatId === chatId && (e.origem === 'eco' || e.text.toLowerCase().includes(RAPIDO_MARCA)))) continue
-    const nome = primeiroNome(clientes[chatId]?.nome)
+    const nome = nomeDoCliente(chatId)
     const r = await offersOrderButtons(chatId, `${nome ? `${nome}, f` : 'F'}icou alguma dúvida no orçamento? Se estiver tudo certo, já posso fechar seu pedido. 🙂`)
     if (r.ok) console.log(`lembrete-rapido: ${chatId} parado há ${Math.round(parado / 60000)} min — mensagem enviada`)
     else console.error(`lembrete-rapido: ${chatId} falhou:`, JSON.stringify(r.data).slice(0, 200))
@@ -5789,7 +5805,7 @@ async function verificarRetomadas(): Promise<void> {
     if (depois.some((e) => e.origem === 'eco' || e.text.toLowerCase().includes(RETOMADA_MARCA))) continue
     if (entradas.some((e) => e.direction === 'in' && (e.text.includes('Fechar pedido') || DESISTIU.test(e.text)))) continue
     retomadasTentadas.add(chave)
-    const nome = primeiroNome(clientes[chatId]?.nome)
+    const nome = nomeDoCliente(chatId)
     // 14/12 (pedido do dono): o segundo toque já leva o desconto no Pix, pela
     // mesma negociação de quando o cliente diz "vou pensar" (4%, depois 5%).
     // RETOMADA_DESCONTO=0 tira o desconto e deixa só a pergunta.
@@ -7042,7 +7058,15 @@ function runAiTool(tu: Anthropic.Messages.ToolUseBlock, chatId: string, pushName
       // o cliente precisa da equipe pra seguir ("agora") ou se é algo que a
       // equipe confirma depois ("no_pedido"); sem isso, vale a regra antiga.
       const quando = input.quando === 'agora' || input.quando === 'no_pedido' ? input.quando : ''
-      const praDepois = quando ? quando === 'no_pedido' && !setor : !setor && !AVISO_IMEDIATO.test(motivo)
+      // 15/12 16h: "É urgente / amanhã" foi pro 0011 na hora, e o cliente
+      // recebeu o agradecimento no meio do pedido. Agora o relay só deixa
+      // sair na hora quando o cliente pediu gente, reclamou, cancelou ou disse
+      // que é só isso; o resto fica pro relatório do fim.
+      const ultimaDoCliente = semFraseDoAnuncio(mensagensDoCliente(chatId).slice(-1)[0] ?? '')
+      const pedeAgora = AVISO_IMEDIATO.test(motivo) || AVISO_IMEDIATO.test(ultimaDoCliente) || FIM_DO_PEDIDO.test(ultimaDoCliente)
+      const adiar = !pedeAgora && (quando === 'agora' || !!setor)
+      if (adiar) console.log(`aviso-equipe: ${chatId} — "${motivo.slice(0, 60)}" fica pro relatório do fim (cliente não pediu atendente)`)
+      const praDepois = adiar || (quando ? quando === 'no_pedido' && !setor : !setor && !AVISO_IMEDIATO.test(motivo))
       // Logo depois de fechar, o que a Sophia anota vai no aviso do pedido que
       // ainda espera a ficha — ou fica de fora, se o aviso já saiu completo.
       const fechouHa = Date.now() - (recentlyClosed.get(chatId) ?? 0)
@@ -7081,6 +7105,16 @@ function runAiTool(tu: Anthropic.Messages.ToolUseBlock, chatId: string, pushName
         if (fechou && Date.now() - fechou < 30 * 60 * 1000 && Date.now() - ultimo < 10 * 60 * 1000 && !novo) {
           console.log(`aviso-equipe: ${chatId} acabou de fechar e a equipe já foi avisada — não repeti`)
           return 'A equipe já recebeu o pedido completo há pouco. Diga numa frase que eles já estão com tudo e respondem por aqui.'
+        }
+      }
+      // 15/12 15h30: dois avisos em 7 segundos e a pergunta do cliente
+      // ("Antes de fechar o pedido…") ficou sem resposta.
+      {
+        let ultimo = 0
+        for (const [k, t] of ultimoAviso) if (k.startsWith(`${chatId}|`) && t > ultimo) ultimo = t
+        if (Date.now() - ultimo < 3 * 60 * 1000 && !/reclama|cancel/i.test(`${motivo} ${ultimaDoCliente}`)) {
+          console.log(`aviso-equipe: ${chatId} avisado há menos de 3 min — não repeti`)
+          return 'A equipe acabou de receber tudo desta conversa. Não chame de novo: responda direto o que o cliente acabou de dizer.'
         }
       }
       void avisarEquipe(chatId, pushName, [setor && `[${setor}]`, motivo].filter(Boolean).join(' ') || undefined, setor)
@@ -7439,11 +7473,54 @@ function ehSaudacao(texto: string): boolean {
   return true
 }
 
+// 15/12 (pedido do dono): perfil salvo como "Secretária", nome de empresa ou
+// abreviação recebia "Boa tarde, Secretária". Isso não é nome de pessoa.
+const NAO_E_NOME = new Set(
+  ('secretaria secretario recepcao recepcionista comercial financeiro vendas venda atendimento contato contatos sac suporte ' +
+    'administrativo administracao adm compras marketing rh escritorio empresa loja lojas grafica papelaria distribuidora ' +
+    'mercado supermercado padaria acougue farmacia drogaria clinica consultorio odonto laboratorio academia studio estudio ' +
+    'salao barbearia oficina auto construtora imobiliaria advocacia contabilidade escola colegio creche igreja paroquia ' +
+    'ministerio associacao instituto fundacao prefeitura buffet restaurante lanchonete pizzaria hamburgueria doceria doces ' +
+    'bolos confeitaria cafe cafeteria bar distribuidor moda boutique pet petshop eventos festas decoracao personalizados ' +
+    'cliente gerente diretor diretora diretoria coordenacao coordenador coordenadora supervisor supervisora dono dona ' +
+    'dr dra doutor doutora prof profa professor professora pastor pastora tio tia vendedor vendedora representante ' +
+    'comprador compradora assistente gestor gestora ceo grupo ltda eireli mei cia')
+    .split(' '),
+)
+const MARCA_DE_EMPRESA = /\b(ltda|eireli|mei|s\/?a|cia|com[eé]rcio|ind[uú]stria|servi[cç]os|solu[cç][oõ]es|group|store|shop)\b|[&@\d]/i
 function primeiroNome(nome?: string): string {
-  const n = (nome ?? '').trim().split(/\s+/)[0] ?? ''
+  const cheio = (nome ?? '').trim()
+  const n = cheio.split(/\s+/)[0] ?? ''
   // Profile names like "~", "Loja 123" or emoji-only are not a name to greet.
-  return /^[A-Za-zÀ-ÿ]{2,}$/.test(n) ? n.charAt(0).toUpperCase() + n.slice(1).toLowerCase() : ''
+  if (!/^[A-Za-zÀ-ÿ]{2,}$/.test(n)) return ''
+  if (NAO_E_NOME.has(normalize(n))) return ''
+  if (MARCA_DE_EMPRESA.test(cheio)) return ''
+  // Abreviação: "JR", "MJ", "ABC Brindes".
+  if (n.length <= 3 && n === n.toUpperCase()) return ''
+  return n.charAt(0).toUpperCase() + n.slice(1).toLowerCase()
 }
+// O nome pra chamar o cliente: o que ele disse, o da ficha, o do perfil.
+function nomeDoCliente(chatId: string, pushName?: string): string {
+  const c = clientes[chatId]
+  return primeiroNome(c?.nomeDito) || primeiroNome(c?.ficha?.nome) || primeiroNome(c?.nome || pushName)
+}
+// A Sophia perguntou o nome (saudação sem nome) e o cliente respondeu.
+const PERGUNTOU_NOME = /com quem eu falo|como posso te chamar|qual (é )?o seu nome|qual seu nome/i
+function nomeRespondido(texto: string): string {
+  const t = texto.trim().replace(/[.!😊🙂]+$/u, '')
+  const m = /^(?:(?:oi|ol[aá]|bom dia|boa tarde|boa noite|tudo bem|tudo [oó]timo)(?:,? e (?:voc[eê]|vc))?[,!?]?\s+)*(meu nome [eé]|me chamo|aqui [eé](?: a| o)?|sou(?: a| o)?|[eé](?: a| o)?|pode me chamar de)?\s*([A-Za-zÀ-ÿ]{2,}(?:\s+[A-Za-zÀ-ÿ]{2,}){0,3})$/i.exec(t)
+  if (!m) return ''
+  const nome = m[2]
+  // Sem "meu nome é"/"sou": só uma resposta curta que não seja frase comum.
+  if (!m[1] && (nome.split(/\s+/).length > 3 || nome.split(/\s+/).some((w) => NAO_E_RESPOSTA_DE_NOME.has(normalize(w))))) return ''
+  return primeiroNome(nome) ? nome : ''
+}
+const NAO_E_RESPOSTA_DE_NOME = new Set(
+  ('sim nao ok okay obrigado obrigada valeu quero queria preciso gostaria tenho pode posso um uma uns umas o a os as ' +
+    'banner cartao cartoes adesivo adesivos panfleto panfletos orcamento valor preco tudo bem bom boa oi ola beleza certo ' +
+    'isso saber fazer ver mais quanto qual como onde quando favor por para pra pro me meu minha voce vc')
+    .split(' '),
+)
 
 // Carrossel de abertura sem chamar a IA. As famílias mais pedidas têm os
 // modelos fixos (títulos exatos da busca, os mesmos de instrucoes.md), então
@@ -8171,6 +8248,9 @@ function semPrecoAntesDoResumo(chatId: string, texto: string, userText: string, 
   // used to pass (14/12): the customer saw prices item by item.
   if (/resumo do pedido|💰\s*\*?total/i.test(texto)) return texto
   if (PEDIU_PRECO.test(userText) || pendingOrder.has(chatId) || negociacaoPix.has(chatId)) return texto
+  // 15/12: duas clientes que pediram orçamento logo na primeira mensagem
+  // ficaram sem o valor. Quem já pediu preço na conversa recebe o preço.
+  if (mensagensDoCliente(chatId).some((t) => PEDIU_PRECO.test(t))) return texto
   let tirou = 0
   const linhas = texto.split('\n').map((linha) => {
     const t = linha.trim()
@@ -8360,6 +8440,16 @@ async function handleWithAIInterno(
   pushName?: string,
 ): Promise<void> {
   if (registrarSemArte(chatId, userText, seq, pushName)) await enviarFichaArte(chatId)
+  {
+    const antes = ultimaSaidaAntes(chatId, seq)
+    const dito = antes && PERGUNTOU_NOME.test(antes.text) ? nomeRespondido(userText) : ''
+    if (dito) {
+      const c = clientes[chatId] ?? tocarCliente(chatId, pushName)
+      c.nomeDito = dito
+      saveClientes()
+      console.log(`nome: cliente disse como quer ser chamado (chatId=${chatId})`)
+    }
+  }
   // Asked on 28/11: a new item is a new product, so Sonnet opens it again
   // (with the carousel) just like at the start of the conversation.
   if (/mais um item|incluir mais|outro (item|produto)|adicionar (mais|outro)|mais (um|algum) produto/i.test(userText)) {
@@ -8502,7 +8592,7 @@ async function handleWithAIInterno(
     novoItemEm.set(chatId, Date.now())
     if (soPedeItemNovo(userText)) {
       console.log(`ai: item novo sem produto — lista de produtos sem chamar a IA (chatId=${chatId})`)
-      const nome = primeiroNome(clientes[chatId]?.nome || pushName)
+      const nome = nomeDoCliente(chatId, pushName)
       await perguntarProduto(chatId, `Beleza${nome ? `, ${nome}` : ''}! Qual o próximo item?`)
       return
     }
@@ -8539,7 +8629,7 @@ async function handleWithAIInterno(
   // posso te ajudar hoje?", not a recap of last week's order. Skipped when the
   // customer came from an ad (Sophia opens with the ad's product) or sent a file.
   const apresentar = apresentarSophia.delete(chatId)
-  const nomeCliente = primeiroNome(clientes[chatId]?.nome || pushName)
+  const nomeCliente = nomeDoCliente(chatId, pushName)
   // 15/12: the ad's ready-made message ("Vi seu anúncio e gostaria de mais
   // informações") gets the same greeting with the three buttons.
   const abreAnuncio = MENSAGEM_PADRAO_ANUNCIO.test(normalize(userText).trim())
@@ -8551,9 +8641,12 @@ async function handleWithAIInterno(
     // dizer o produto recebe uma pergunta própria: que bom que viu, qual produto.
     const ola = `${abre}${nome ? `, ${nome}` : ''}, tudo bem?`
     const souSophia = apresentar ? ' Eu sou a Sophia, assistente virtual da Quick Gráfica.' : ''
+    // 15/12: perfil sem nome de pessoa (empresa, profissão, abreviação):
+    // a Sophia pergunta com quem fala, pra chamar pelo nome dali em diante.
+    const comQuem = nome ? '' : ' Com quem eu falo?'
     const texto = abreAnuncio
-      ? `${ola} Que bom que você viu o nosso anúncio! 😊${souSophia} Qual produto você está procurando? Assim eu já te ajudo com o orçamento.`
-      : `${ola}${souSophia} Em que posso te ajudar hoje? 😊`
+      ? `${ola} Que bom que você viu o nosso anúncio! 😊${souSophia}${comQuem} ${comQuem ? 'E qual' : 'Qual'} produto você está procurando? Assim eu já te ajudo com o orçamento.`
+      : `${ola}${souSophia}${comQuem} ${comQuem ? 'E em' : 'Em'} que posso te ajudar hoje? 😊`
     console.log(`ai: saudação de início de conversa respondida sem chamar a IA (chatId=${chatId})`)
     // 13/12: the same greeting, with the ways to go on as buttons. 15/12:
     // WhatsApp keeps a link button in a message of its own, so "Falar com
@@ -8725,11 +8818,18 @@ async function handleWithAIInterno(
     // value that changed every minute would void the cached history each turn.
     const hoje = new Date().toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo', weekday: 'long', day: '2-digit', month: '2-digit', year: 'numeric' })
     const extras: Anthropic.Messages.TextBlockParam[] = [{ type: 'text', text: `Hoje é ${hoje} (horário de Brasília).` }]
-    if (pushName) {
-      extras.push({
-        type: 'text',
-        text: `Nome do cliente (perfil do WhatsApp, pode não ser o nome que ele usa pra se apresentar): ${pushName}`,
-      })
+    {
+      const nome = nomeDoCliente(chatId, pushName)
+      if (clientes[chatId]?.nomeDito && nome) {
+        extras.push({ type: 'text', text: `Nome do cliente (ele mesmo disse): ${nome}. Chame por esse nome.` })
+      } else if (nome) {
+        extras.push({ type: 'text', text: `Nome do cliente (perfil do WhatsApp, pode não ser o nome que ele usa pra se apresentar): ${pushName}` })
+      } else {
+        extras.push({
+          type: 'text',
+          text: `O perfil do WhatsApp deste cliente não traz um nome de pessoa${pushName ? ' (é nome de empresa, profissão ou abreviação)' : ''}. Não chame o cliente pelo perfil. Se a conversa ainda não perguntou, pergunte uma vez, de forma natural, com quem você fala; quando ele disser, chame pelo nome.`,
+        })
+      }
     }
     const recesso = avisoRecesso()
     if (recesso) extras.push({ type: 'text', text: recesso })
