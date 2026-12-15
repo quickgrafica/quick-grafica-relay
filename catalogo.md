@@ -137,7 +137,7 @@ Base de conhecimento gerada a partir da planilha de produtos. Use este arquivo p
 ### Folha Adesivo Personalizado (A69E2B83)
 - Formato: Personalizado | Material: Adesivo | Acabamento: Semi corte Personalizado | Cores/Impressão: 4x0 - Colorido Frente | Prazo: 1 a 3 dias úteis + Prazo de envio.
 - Preço por quantidade: 1-5un: R$ 10,90/un; 6-9un: R$ 9,90/un; 10-24un: R$ 9,75/un; 25-49un: R$ 9,50/un; 50-99un: R$ 9,25/un; 100-499un: R$ 9,00/un; 500-10000un: R$ 8,75/un
-- Opções: [material] Papel Adesivo Brilho; [material] Papel Adesivo Fosco; [material] Couchê Adesivo Semi Brilho (+R$ 1,00); [material] Vinil Adesivo Brilho (+R$ 4,00); [material] Vinil Adesivo Fosco (+R$ 4,00); [material] Vinil Adesivo Transparente (+R$ 4,00); [material] Vinil Adesivo Metalizado (+R$ 8,00)
+- Opções: [material] Papel Adesivo Brilho; [material] Papel Adesivo Fosco; [material] Couchê Adesivo Semi Brilho (+R$ 1,00); [material] Vinil Adesivo Brilho (+R$ 4,00); [material] Vinil Adesivo Fosco (+R$ 4,00); [material] Vinil Adesivo Transparente (+R$ 4,00); [material] Vinil Adesivo Metalizado (+R$ 8,00); [revestimento] Sem Revestimento; [revestimento] Laminação Brilho (+R$ 4,00); [revestimento] Laminação Fosca (+R$ 4,00)
 
 ### Adesivo Metalizado com Tinta Branca (A5771568)
 - Formato: Personalizado | Material: Vinil Adesivo Metalizado | Acabamento: Semi Corte Personalizado | Cores/Impressão: 5x0 - Colorido Frente com tinta branca | Prazo: 2 a 3 dias úteis + Prazo de envio.

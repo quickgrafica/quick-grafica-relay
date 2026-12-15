@@ -2389,6 +2389,21 @@ function materialsFromStaticBody(e: CatalogEntry | undefined): Array<{ name: str
   return out
 }
 
+function sheetLaminations(): Array<{ name: string; extra: number }> {
+  const e = sheetEntry()
+  const daApi = e?.api
+    ? asArray<ApiVariation>(e.api.variacoes)
+        .filter((v) => v?.nome && /revestimento|lamina/i.test(`${v.opcao ?? ''} ${v.nome}`) && !/material/i.test(v.opcao ?? ''))
+        .map((v) => ({ name: v.nome, extra: Number.isFinite(toNumber(v.valor)) ? toNumber(v.valor) : 0 }))
+    : []
+  if (daApi.length > 0) return daApi
+  const body = staticSheetEntry()?.body ?? ''
+  return [...body.matchAll(/\[revestimento\]\s*([^;(\n]+?)\s*(?:\(\+R\$\s*([\d.,]+)\))?(?=;|\n|$)/gi)].map((m) => ({
+    name: m[1].trim(),
+    extra: m[2] ? parseBRL(m[2]) : 0,
+  }))
+}
+
 function sheetMaterials(): Array<{ name: string; extra: number }> {
   const e = sheetEntry()
   if (!e) return []
@@ -2491,7 +2506,7 @@ function materialList(): string {
 // until the round limit, on every message of that conversation. So the
 // arithmetic for these two lives here as well, and there is nothing to ignore.
 interface SheetVariant {
-  chave: 'tinta-branca' | 'hotstamping'
+  chave: 'tinta-branca' | 'hotstamping' | 'metalizado-tinta-branca'
   nome: string
   titulo: (t: string) => boolean
 }
@@ -2506,15 +2521,39 @@ const SHEET_VARIANTS: SheetVariant[] = [
     nome: 'Adesivo Transparente com Hotstamping',
     titulo: (t) => t.includes('adesivo') && t.includes('transparente') && /hot ?stamping/.test(t),
   },
+  // 15/12: o metalizado com tinta branca também é produto próprio, por folha,
+  // com tabela dele. Antes caía na folha comum com o material metalizado.
+  {
+    chave: 'metalizado-tinta-branca',
+    nome: 'Adesivo Metalizado com Tinta Branca',
+    titulo: (t) => t.includes('adesivo') && t.includes('metalizado') && t.includes('tinta branca'),
+  },
 ]
 
 // Which of them the model means, whether it said so in `produto` or — as it
-// tends to — in `material`. Metalizado + tinta branca is NOT one of them.
+// tends to — in `material`.
 function sheetVariantFor(produto?: string, material?: string): SheetVariant | undefined {
   const t = normalize(`${produto ?? ''} ${material ?? ''}`)
   if (/hot ?stamping/.test(t)) return SHEET_VARIANTS[1]
+  if (t.includes('tinta branca') && /metaliz|prata/.test(t)) return SHEET_VARIANTS[2]
   if (t.includes('tinta branca') && !/metaliz|prata|dourad|ouro/.test(t)) return SHEET_VARIANTS[0]
   return undefined
+}
+
+// 15/12: pedido grande de adesivo (mais de 1.000) recebe o preço do site, mas
+// a equipe vê se outro processo de produção sai mais em conta.
+const ADESIVO_PEDIDO_GRANDE = 1000
+function fechamentoAdesivo(quantidade: number): string {
+  if (quantidade <= ADESIVO_PEDIDO_GRANDE)
+    // Inside the table there is no "big order" to confirm (09/11: only a
+    // quantity above the last price tier goes to the team, handled above).
+    return '- Pode fechar esse valor normalmente.'
+  return (
+    `- PEDIDO GRANDE (mais de ${ADESIVO_PEDIDO_GRANDE.toLocaleString('pt-BR')} adesivos): passe o TOTAL acima como o preço do site, ` +
+    'e diga numa frase que vai ver com a equipe se consegue um processo de produção mais em conta pra essa quantidade ' +
+    '(ex.: "No site fica R$ X, mas vou ver com a equipe o que a gente consegue de preço pra essa quantidade."). ' +
+    'Em seguida chame chamar_equipe (motivo: "orçamento de adesivo em grande quantidade: <produto, material, tamanho, quantidade, total do site>"). Não prometa desconto.'
+  )
 }
 
 function sheetVariantEntry(v: SheetVariant): CatalogEntry | undefined {
@@ -2571,9 +2610,7 @@ function quoteSheetVariant(v: SheetVariant, larguraCm: number, alturaCm: number,
     `- Faixa para ${folhas} folha(s): ${ate} folhas a ${brl(tier.price)}/folha`,
     `- TOTAL: ${brl(tier.price * folhas)}`,
     opcionais.length ? `- Se o cliente pedir um opcional, o total passa a ser: ${opcionais.join('; ')}` : '',
-    // Inside the table there is no "big order" to confirm (09/11: only a
-    // quantity above the last price tier goes to the team, handled above).
-    '- Pode fechar esse valor normalmente.',
+    fechamentoAdesivo(quantidade),
   ]
     .filter(Boolean)
     .join('\n')
@@ -2647,6 +2684,11 @@ function quoteSheetStickers(
   }
 
   const unit = tier.price + extra
+  // 15/12: a folha comum também tem revestimento (sem, laminação brilho ou
+  // fosca). Os totais vêm prontos, como nos produtos próprios.
+  const laminacoes = sheetLaminations()
+    .filter((l) => l.extra > 0)
+    .map((l) => `${l.name} ${brl((unit + l.extra) * folhas)}`)
   return [
     'CÁLCULO OFICIAL DO SISTEMA — use exatamente estes números, não recalcule:',
     `- Produto: Folha Adesivo Personalizado (${SHEET_PRODUCT_CODE}) — ${materialName}`,
@@ -2654,10 +2696,9 @@ function quoteSheetStickers(
     `- ${quantidade} adesivos ÷ ${perSheet} por folha = ${folhas} folha(s), arredondando pra cima`,
     `- Faixa para ${folhas} folha(s): ${tier.min}-${tier.max} folhas a ${brl(tier.price)}/folha` +
       (extra ? ` + ${brl(extra)} de ${materialName} = ${brl(unit)}/folha` : ''),
-    `- TOTAL: ${brl(unit * folhas)}`,
-    // Inside the table there is no "big order" to confirm (09/11: only a
-    // quantity above the last price tier goes to the team, handled above).
-    '- Pode fechar esse valor normalmente.',
+    `- TOTAL: ${brl(unit * folhas)} (sem laminação)`,
+    laminacoes.length ? `- Com laminação, o total passa a ser: ${laminacoes.join('; ')}` : '',
+    fechamentoAdesivo(quantidade),
     material ? '' : `- O cliente ainda não escolheu material; este total usa "${materialName}". Materiais reais: ${materialList()}`,
   ]
     .filter(Boolean)
@@ -2982,7 +3023,7 @@ const AI_TOOLS: Anthropic.Messages.Tool[] = [
   {
     name: 'calcular_folha_adesivo',
     description:
-      'Preço oficial de adesivo cortado em folha 30x45cm (e dos produtos "tinta branca" e "hotstamping"): quantos cabem, quantas folhas, faixa e total. Use sempre que pedirem adesivo personalizado por tamanho e quantidade; nunca calcule de cabeça.',
+      'Preço oficial de adesivo cortado em folha 30x45cm (e dos produtos "transparente com tinta branca", "metalizado com tinta branca" e "hotstamping"): quantos cabem, quantas folhas, faixa, total com e sem laminação. Use sempre que pedirem adesivo personalizado por tamanho e quantidade; nunca calcule de cabeça.',
     input_schema: {
       type: 'object',
       properties: {
@@ -2990,7 +3031,7 @@ const AI_TOOLS: Anthropic.Messages.Tool[] = [
         altura_cm: { type: 'number', description: 'Da mensagem mais recente do cliente.' },
         quantidade: { type: 'number', description: 'Quantidade de ADESIVOS (não folhas).' },
         material: { type: 'string', description: 'Ex.: "Vinil Adesivo Brilho". Vazio se ele não escolheu.' },
-        produto: { type: 'string', description: 'Vazio = adesivo comum; "tinta branca" ou "hotstamping" para esses produtos.' },
+        produto: { type: 'string', description: 'Vazio = adesivo comum (Folha Adesivo Personalizado); "transparente tinta branca", "metalizado tinta branca" ou "hotstamping" para esses produtos.' },
       },
       required: ['largura_cm', 'altura_cm', 'quantidade'],
     },
@@ -10089,6 +10130,8 @@ app.get('/folha-check', (c) => {
     exemploTintaBranca100Adesivos5x5: quoteSheetStickers(5, 5, 100, undefined, 'tinta branca'),
     exemploHotstamping100Adesivos5x5: quoteSheetStickers(5, 5, 100, undefined, 'hotstamping'),
     exemploTintaBrancaPeloMaterial: quoteSheetStickers(5, 5, 100, 'Vinil Adesivo Transparente Brilho + Tinta Branca'),
+    exemploMetalizadoTintaBranca100Adesivos5x5: quoteSheetStickers(5, 5, 100, undefined, 'metalizado tinta branca'),
+    exemploPedidoGrande5000Vinil5x5: quoteSheetStickers(5, 5, 5000, 'Vinil Adesivo Brilho'),
   })
 })
 
