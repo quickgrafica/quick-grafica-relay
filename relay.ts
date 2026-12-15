@@ -2848,6 +2848,87 @@ function quoteTattooCartela(
     .join('\n')
 }
 
+// DTF UV stickers (asked on 15/12): the customer gives the size of one
+// sticker and how many; we fit them on each format, like the site does, and
+// recommend the cheapest. Few units land on A4, a few more on A3, and big
+// runs on the half-metre roll, because that is how the price tables fall.
+// Print areas: A4 and A3 come from the site's product pages; the roll's
+// 56x48cm is an estimate (58x50cm material minus 1cm margin each side).
+const DTF_UV_FORMATOS = [
+  { code: '0CCEBBDB', nome: 'Cartela A4 (21x30cm)', unidade: 'cartela', wCm: 19, hCm: 27 },
+  { code: '9297BB28', nome: 'Cartela A3 (30x42cm)', unidade: 'cartela', wCm: 27, hCm: 40 },
+  { code: '80FB7C59', nome: 'Meio metro linear (58x50cm)', unidade: 'meio metro', wCm: 56, hCm: 48 },
+]
+
+function entradaPorCodigo(code: string): { live?: CatalogEntry; stat?: CatalogEntry } {
+  return {
+    live: CATALOG_ENTRIES.find((e) => e.heading.includes(code)),
+    stat: STATIC_ENTRIES.find((e) => e.heading.includes(code)),
+  }
+}
+
+function faixasPorCodigo(code: string): Array<{ min: number; max: number; price: number }> {
+  const { live, stat } = entradaPorCodigo(code)
+  if (live?.api) {
+    const tiers = priceTiers(live.api)
+    if (tiers.length > 0) {
+      return tiers.map((t, i) => ({
+        min: t.min,
+        max: t.perUnit ? t.max : i + 1 < tiers.length ? tiers[i + 1].min - 1 : Number.MAX_SAFE_INTEGER,
+        price: t.price,
+      }))
+    }
+  }
+  const own = live && !live.api ? tiersFromStaticBody(live) : []
+  return own.length ? own : tiersFromStaticBody(stat)
+}
+
+function quoteDtfUv(larguraCm: number, alturaCm: number, quantidade: number): string {
+  const valido = (n: number, max: number) => Number.isFinite(n) && n > 0 && n <= max
+  if (!valido(larguraCm, 200) || !valido(alturaCm, 200) || !valido(quantidade, 1_000_000)) {
+    return 'Medidas ou quantidade inválidas. Pergunte a largura e a altura de UM adesivo em cm, e quantos adesivos ele precisa.'
+  }
+  const opcoes: Array<{ nome: string; unidade: string; porFolha: number; folhas: number; preco: number; total: number }> = []
+  const linhas: string[] = []
+  for (const f of DTF_UV_FORMATOS) {
+    const porFolha = Math.max(
+      Math.floor(f.wCm / larguraCm) * Math.floor(f.hCm / alturaCm),
+      Math.floor(f.wCm / alturaCm) * Math.floor(f.hCm / larguraCm),
+    )
+    if (porFolha < 1) {
+      linhas.push(`- ${f.nome}: não cabe um adesivo de ${larguraCm}x${alturaCm}cm`)
+      continue
+    }
+    const folhas = Math.ceil(quantidade / porFolha)
+    const tiers = faixasPorCodigo(f.code)
+    const tier = tiers.find((t) => folhas >= t.min && folhas <= t.max) ?? (tiers.length && folhas < tiers[0].min ? tiers[0] : undefined)
+    if (!tier) {
+      linhas.push(`- ${f.nome}: cabem ${porFolha} por ${f.unidade}; seriam ${folhas}, fora da tabela de preço — a equipe confirma`)
+      continue
+    }
+    const total = tier.price * folhas
+    opcoes.push({ nome: f.nome, unidade: f.unidade, porFolha, folhas, preco: tier.price, total })
+    linhas.push(`- ${f.nome}: cabem ${porFolha} por ${f.unidade} → ${folhas} × ${brl(tier.price)} = ${brl(total)}`)
+  }
+  if (opcoes.length === 0) {
+    console.error(`calcular_adesivo_dtf: sem preço para ${larguraCm}x${alturaCm} x${quantidade}`)
+    return [
+      `Nenhum formato de DTF UV deu preço para ${quantidade} adesivo(s) de ${larguraCm}x${alturaCm}cm:`,
+      ...linhas,
+      'Não estime o valor — diga que a equipe confirma.',
+    ].join('\n')
+  }
+  const melhor = [...opcoes].sort((a, b) => a.total - b.total)[0]
+  return [
+    'CÁLCULO OFICIAL DO SISTEMA — use exatamente estes números, não recalcule:',
+    `- ${quantidade} adesivo(s) DTF UV de ${larguraCm}x${alturaCm}cm, em cada formato:`,
+    ...linhas,
+    `- MAIS EM CONTA: ${melhor.nome} — ${melhor.folhas} ${melhor.unidade}(s) com ${melhor.porFolha} cada, total ${brl(melhor.total)}. Indique esse.`,
+    '- Mostre a indicação e o total. Cite outro formato só se ficar perto no preço.',
+    '- O encaixe é uma conta pelo tamanho; a equipe confere na arte quantos cabem de fato.',
+  ].join('\n')
+}
+
 const AI_TOOLS: Anthropic.Messages.Tool[] = [
   {
     name: 'buscar_catalogo',
@@ -2905,6 +2986,20 @@ const AI_TOOLS: Anthropic.Messages.Tool[] = [
         quantidade: { type: 'number', description: 'Quantidade de ADESIVOS (não folhas).' },
         material: { type: 'string', description: 'Ex.: "Vinil Adesivo Brilho". Vazio se ele não escolheu.' },
         produto: { type: 'string', description: 'Vazio = adesivo comum; "tinta branca" ou "hotstamping" para esses produtos.' },
+      },
+      required: ['largura_cm', 'altura_cm', 'quantidade'],
+    },
+  },
+  {
+    name: 'calcular_adesivo_dtf',
+    description:
+      'Preço oficial de adesivo DTF UV (copo, garrafa, objeto) pelo tamanho de cada adesivo e a quantidade: quantos cabem na cartela A4, na A3 e no meio metro linear, quantas vão e o total de cada, indicando o mais em conta. Use assim que tiver tamanho e quantidade, ANTES de mostrar os formatos; nunca calcule de cabeça.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        largura_cm: { type: 'number', description: 'De UM adesivo.' },
+        altura_cm: { type: 'number', description: 'De UM adesivo.' },
+        quantidade: { type: 'number', description: 'Quantidade de ADESIVOS (não cartelas).' },
       },
       required: ['largura_cm', 'altura_cm', 'quantidade'],
     },
@@ -6721,6 +6816,9 @@ function runAiTool(tu: Anthropic.Messages.ToolUseBlock, chatId: string, pushName
         typeof input.material === 'string' && input.material.trim() ? input.material : undefined,
         typeof input.produto === 'string' && input.produto.trim() ? input.produto : undefined,
       )
+    }
+    if (tu.name === 'calcular_adesivo_dtf') {
+      return quoteDtfUv(Number(input.largura_cm), Number(input.altura_cm), Number(input.quantidade))
     }
     if (tu.name === 'calcular_cartela_tatuagem') {
       return quoteTattooCartela(
