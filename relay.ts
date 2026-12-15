@@ -4686,6 +4686,9 @@ function agendarLembreteEquipe(chatId: string, tipo: 'pedido' | 'atendimento'): 
 async function enviarLembreteEquipe(chatId: string, tipo: 'pedido' | 'atendimento', desde: number): Promise<void> {
   const equipeRespondeu = log.some((e) => e.chatId === chatId && e.direction === 'out' && e.origem === 'eco' && e.timestamp >= desde)
   if (equipeRespondeu || sophiaPausada(chatId) || emSombra(chatId)) return
+  // O cliente já recebeu o botão pro WhatsApp do atendente: "te respondem por
+  // aqui" contradiria o que a Sophia acabou de dizer.
+  if ((linkAtendenteEm.get(chatId) ?? 0) >= desde) return
   const nome = primeiroNome(clientes[chatId]?.nome)
   const oi = nome ? `${nome}, ` : ''
   const texto = !horarioDeAtendimento()
@@ -5097,6 +5100,7 @@ async function receberFicha(chatId: string, responseJson: string | undefined, re
     const doPedido = esperando.motivo.replace(/^✅\s*PEDIDO FECHADO:?\s*/i, '')
     if (await avisarCadastro(chatId, ficha, temperatura, `Pedido fechado: ${doPedido}`)) {
       agendarLembreteEquipe(chatId, 'pedido')
+      await enviarLinkAposAviso(chatId, 'pedido', pushName)
       return
     }
     const cadastro = [`cadastro: ${ficha.nome}`, ficha.empresa, ficha.documento, ficha.email, `${ficha.endereco} CEP ${ficha.cep}`].filter(Boolean).join(', ')
@@ -5356,8 +5360,26 @@ function telefoneLegivel(numero: string): string {
 // `motivo` comes from the assistant's chamar_equipe (a typed request, or a
 // promise that "a equipe confirma"); the button sends none. A request for a
 // different sector is a new alert, the same one inside 30 minutes is not.
-async function avisarEquipe(chatId: string, pushName?: string, motivo?: string, setor?: string): Promise<void> {
-  if (!EQUIPE_WHATSAPP) return
+// 15/12 (pedido do dono): o relatório continua indo pro 0011, e logo depois o
+// cliente recebe o agradecimento com o botão que abre o WhatsApp do atendente,
+// já com uma mensagem pronta dizendo que a Sophia passou o pedido. Assim o
+// atendente acha o relatório pelo número de quem chamou. Uma vez por conversa.
+async function avisarEquipe(
+  chatId: string,
+  pushName?: string,
+  motivo?: string,
+  setor?: string,
+  opcoes: { semLink?: boolean } = {},
+): Promise<void> {
+  const foi = await enviarAvisoEquipe(chatId, pushName, motivo, setor)
+  if (!foi || opcoes.semLink || motivo === 'Teste do aviso') return
+  // Orçamento em aberto: o cliente não fechou. Ficha sem pedido: a venda ainda
+  // está acontecendo. Atualização: o cliente já recebeu o botão no fechamento.
+  if (setor === 'pendencias' || setor === 'cadastro' || setor === 'atualizacao') return
+  await enviarLinkAposAviso(chatId, setor === 'pedido-fechado' ? 'pedido' : setor === 'acompanhar' ? 'acompanhar' : 'atendimento', pushName)
+}
+async function enviarAvisoEquipe(chatId: string, pushName?: string, motivo?: string, setor?: string): Promise<boolean> {
+  if (!EQUIPE_WHATSAPP) return false
   // 28/11 13:49: a second order closed 3 minutes after the first one and its
   // alert was swallowed as "já avisado" — same chat, same sector. The subject
   // is part of the key now: the same request inside 30 minutes is still
@@ -5367,7 +5389,7 @@ async function avisarEquipe(chatId: string, pushName?: string, motivo?: string, 
   const antes = ultimoAviso.get(chaveAviso)
   if (antes && Date.now() - antes < AVISO_INTERVALO_MS) {
     console.log(`aviso-equipe: ${chatId} já avisado há pouco — não repeti`)
-    return
+    return false
   }
   ultimoAviso.set(chaveAviso, Date.now())
   if (setor === 'pedido-fechado' && motivo) avisoPedidoEnviado.set(chatId, motivo)
@@ -5397,7 +5419,7 @@ async function avisarEquipe(chatId: string, pushName?: string, motivo?: string, 
     `🔔 *${partes.titulo}*\n\n👤 Cliente: ${params[0]}\n📞 Telefone: ${params[1]}\n\n🧾 Pedido: ${partes.pedido}\n💳 Pagamento: ${partes.pagamento}\n📌 Pendências: ${partes.pendencias}\n\nResponder: ${params[3]}`
   if (await avisoEmTexto(phoneId, destino, texto)) {
     console.log(`aviso-equipe: avisado ${EQUIPE_WHATSAPP} sobre ${chatId} (texto, janela aberta)`)
-    return
+    return true
   }
   const v2 = await statusModeloAviso(waba, false, MODELO_AVISO_V2)
   const enviarModelo = (nomeModelo: string, valores: string[]) =>
@@ -5419,7 +5441,7 @@ async function avisarEquipe(chatId: string, pushName?: string, motivo?: string, 
     if (r.ok) {
       console.log(`aviso-equipe: avisado ${EQUIPE_WHATSAPP} sobre ${chatId} (modelo novo)`)
       guardarAvisoEmModelo(phoneId, texto)
-      return
+      return true
     }
     console.error('aviso-equipe: modelo novo recusado, indo do antigo:', JSON.stringify(r.data).slice(0, 300))
   }
@@ -5429,7 +5451,7 @@ async function avisarEquipe(chatId: string, pushName?: string, motivo?: string, 
     if (r.ok) {
       console.log(`aviso-equipe: avisado ${EQUIPE_WHATSAPP} sobre ${chatId} (modelo)`)
       guardarAvisoEmModelo(phoneId, texto)
-      return
+      return true
     }
   } else {
     console.log(`aviso-equipe: modelo "${EQUIPE_MODELO}" ainda não aprovado (${modelo.status}${modelo.motivo ? `: ${modelo.motivo}` : ''}) — tentando texto livre`)
@@ -5441,6 +5463,7 @@ async function avisarEquipe(chatId: string, pushName?: string, motivo?: string, 
     console.error(
       `aviso-equipe: NÃO entregue a ${EQUIPE_WHATSAPP} — sem modelo aprovado e a equipe não escreveu para este número nas últimas 24h`,
     )
+  return r.ok
 }
 
 // Splits what the alert carries into the lines of the new template. The
@@ -5509,6 +5532,18 @@ function teveConversa(chatId: string): boolean {
 }
 async function mandarParaAtendente(chatId: string, replyTo?: string, pushName?: string): Promise<void> {
   const comConversa = teveConversa(chatId)
+  if (comConversa) {
+    // Já teve conversa: o relatório vai pro 0011 e o cliente recebe o botão
+    // dizendo que o atendente já está com tudo.
+    logMessage({ direction: 'in', chatId, text: '🙋 Cliente pediu para falar com a equipe', timestamp: Date.now() })
+    linkAtendenteEm.delete(chatId)
+    const foiAviso = await enviarAvisoEquipe(chatId, pushName)
+    if (foiAviso) {
+      await enviarLinkAposAviso(chatId, 'atendimento', pushName, replyTo)
+      if ((linkAtendenteEm.get(chatId) ?? 0) > 0) return
+    }
+    // Aviso ou botão não saiu: cai no caminho de sempre abaixo.
+  }
   const dentro = horarioDeAtendimento()
   const foi = await enviarBotaoAtendente(
     chatId,
@@ -5517,6 +5552,7 @@ async function mandarParaAtendente(chatId: string, replyTo?: string, pushName?: 
       : `Prontinho! É só tocar no botão abaixo que você vai direto pro WhatsApp do nosso atendente. ${emRecesso() ? 'Estamos em férias coletivas, e ele' : 'Agora estamos fora do horário, e ele'} responde ${proximaAbertura()}. Obrigada por falar comigo, e se precisar de qualquer coisa, é só me chamar aqui. 😊`,
     replyTo,
   )
+  if (foi) linkAtendenteEm.set(chatId, Date.now())
   if (!foi) {
     const quando = dentro
       ? 'alguém te responde por aqui mesmo'
@@ -5525,13 +5561,61 @@ async function mandarParaAtendente(chatId: string, replyTo?: string, pushName?: 
   }
   logMessage({ direction: 'in', chatId, text: '🙋 Cliente pediu para falar com a equipe', timestamp: Date.now() })
   // Sem link (o aviso é o único jeito de a equipe saber) ou com conversa: avisa.
-  if (comConversa || !foi) await avisarEquipe(chatId, pushName)
+  if (!foi) await avisarEquipe(chatId, pushName, undefined, undefined, { semLink: true })
+  else if (comConversa) console.log(`atendente: ${chatId} — botão direto depois de o aviso falhar`)
   else console.log(`atendente: ${chatId} pediu no começo da conversa — foi direto pro link, sem aviso pra equipe`)
 }
 
-async function enviarBotaoAtendente(chatId: string, texto: string, replyTo?: string): Promise<boolean> {
+type TipoLink = 'pedido' | 'acompanhar' | 'atendimento'
+// Conversas em que a Sophia está respondendo agora: o botão espera a resposta
+// dela terminar, pra não chegar no meio do resumo do fechamento.
+const respondendo = new Set<string>()
+const linkPendente = new Map<string, { tipo: TipoLink; pushName?: string }>()
+const linkAtendenteEm = new Map<string, number>()
+function mensagemProAtendente(tipo: TipoLink, pushName?: string): string {
+  const oque = tipo === 'pedido' ? 'meu pedido' : tipo === 'acompanhar' ? 'que quero saber do meu pedido' : 'o que eu preciso'
+  const nome = primeiroNome(pushName)
+  return `Olá! Vim pelo atendimento da Sophia, no WhatsApp da Quick Gráfica. Ela já passou ${oque} pra vocês.${nome ? ` Meu nome é ${nome}.` : ''}`
+}
+async function enviarLinkAposAviso(chatId: string, tipo: TipoLink, pushName?: string, replyTo?: string): Promise<void> {
+  if (respondendo.has(chatId)) {
+    const antes = linkPendente.get(chatId)
+    if (!antes || tipo === 'pedido') linkPendente.set(chatId, { tipo, pushName })
+    return
+  }
+  const ini = inicioDaConversa(chatId, Number.MAX_SAFE_INTEGER)
+  if ((linkAtendenteEm.get(chatId) ?? 0) >= ini) {
+    console.log(`atendente: ${chatId} já recebeu o botão nesta conversa — não repeti`)
+    return
+  }
+  const abre =
+    tipo === 'pedido'
+      ? 'Pronto! Seu pedido já foi encaminhado pro nosso atendente. Muito obrigada! Se quiser acompanhar o seu pedido com ele, é só tocar no botão abaixo.'
+      : tipo === 'acompanhar'
+        ? 'Pronto! Já encaminhei pro nosso atendente que você quer saber do seu pedido. Muito obrigada! Se quiser acompanhar com ele, é só tocar no botão abaixo.'
+        : 'Pronto! Já encaminhei tudo o que a gente conversou pro nosso atendente. Muito obrigada! Se quiser acompanhar com ele, é só tocar no botão abaixo.'
+  const fora = horarioDeAtendimento() ? '' : ` ${emRecesso() ? 'Estamos em férias coletivas, e ele' : 'Agora estamos fora do horário, e ele'} responde ${proximaAbertura()}.`
+  const foi = await enviarBotaoAtendente(
+    chatId,
+    `${abre}${fora} Se precisar de qualquer coisa, é só me chamar aqui. 😊`,
+    replyTo,
+    mensagemProAtendente(tipo, pushName),
+  )
+  if (foi) {
+    linkAtendenteEm.set(chatId, Date.now())
+    console.log(`atendente: ${chatId} recebeu o botão depois do aviso (${tipo})`)
+  }
+}
+async function enviarLinkPendente(chatId: string): Promise<void> {
+  const p = linkPendente.get(chatId)
+  if (!p) return
+  linkPendente.delete(chatId)
+  await enviarLinkAposAviso(chatId, p.tipo, p.pushName)
+}
+
+async function enviarBotaoAtendente(chatId: string, texto: string, replyTo?: string, mensagem?: string): Promise<boolean> {
   if (!ATENDENTE_WHATSAPP) return false
-  const url = `https://wa.me/${ATENDENTE_WHATSAPP}?text=${encodeURIComponent('Olá! Vim pelo atendimento da Sophia, no WhatsApp da Quick Gráfica.')}`
+  const url = `https://wa.me/${ATENDENTE_WHATSAPP}?text=${encodeURIComponent(mensagem ?? 'Olá! Vim pelo atendimento da Sophia, no WhatsApp da Quick Gráfica.')}`
   const body: Record<string, unknown> = {
     messaging_product: 'whatsapp',
     to: chatId,
@@ -6930,9 +7014,8 @@ function runAiTool(tu: Anthropic.Messages.ToolUseBlock, chatId: string, pushName
           return 'A equipe já recebeu o pedido completo há pouco. Diga numa frase que eles já estão com tudo e respondem por aqui.'
         }
       }
-      if (/prazo urgente/i.test(motivo) && horarioDeAtendimento()) ofertarAtendente.add(chatId)
       void avisarEquipe(chatId, pushName, [setor && `[${setor}]`, motivo].filter(Boolean).join(' ') || undefined, setor)
-      return `Equipe avisada${setor ? ` (setor: ${setor})` : ''}. Diga ao cliente numa frase que já avisou e que respondem por aqui mesmo.`
+      return `Equipe avisada${setor ? ` (setor: ${setor})` : ''}. Diga ao cliente numa frase curta que já passou pra equipe. Não diga que respondem por aqui nem agradeça: logo depois da sua resposta o sistema manda o agradecimento com o botão pra ele falar direto com o atendente.`
     }
     if (tu.name === 'buscar_catalogo') {
       const qtd = Number(input.quantidade)
@@ -7877,9 +7960,15 @@ async function insistiuDescontoPix(chatId: string, replyTo?: string, pushName?: 
   neg.nivel = 3
   console.log(`pix: cliente quer mais que 5% — atendente (chatId=${chatId})`)
   const quando = horarioDeAtendimento() ? '' : ` ${emRecesso() ? 'Estamos em férias coletivas, e ele' : 'Agora estamos fora do horário, e ele'} responde ${proximaAbertura()}.`
-  const foi = await enviarBotaoAtendente(chatId, `Entendi! Pra ver uma condição diferente dessa, o nosso atendente pode te ajudar. Toque no botão abaixo pra falar com ele no WhatsApp.${quando} 🙂`, replyTo)
-  if (!foi) await sendText(chatId, `Entendi! Já avisei o nosso atendente pra ver uma condição diferente dessa pra você.${quando} 🙂`, replyTo)
-  void avisarEquipe(chatId, pushName, `💬 Cliente pediu desconto maior que 5% no Pix (total do pedido ${brl(neg.total)})`)
+  await avisarEquipe(chatId, pushName, `💬 Cliente pediu desconto maior que 5% no Pix (total do pedido ${brl(neg.total)})`, undefined, { semLink: true })
+  const foi = await enviarBotaoAtendente(
+    chatId,
+    `Entendi! Já passei seu pedido pro nosso atendente ver uma condição diferente dessa. Pra agilizar, é só tocar no botão abaixo e enviar a mensagem que já vai pronta.${quando} 🙂`,
+    replyTo,
+    `${mensagemProAtendente('pedido', pushName)} Queria ver uma condição melhor no Pix.`,
+  )
+  if (foi) linkAtendenteEm.set(chatId, Date.now())
+  else await sendText(chatId, `Entendi! Já avisei o nosso atendente pra ver uma condição diferente dessa pra você.${quando} 🙂`, replyTo)
   return true
 }
 async function negociarPix(chatId: string, userText: string, seq: number, replyTo?: string, pushName?: string): Promise<boolean> {
@@ -7932,15 +8021,19 @@ async function handleWithAI(chatId: string, wamid: string, userText: string, seq
     return
   }
   ofertarAtendente.delete(chatId)
-  await handleWithAIInterno(chatId, wamid, userText, seq, pushName)
+  respondendo.add(chatId)
+  try {
+    await handleWithAIInterno(chatId, wamid, userText, seq, pushName)
+  } finally {
+    respondendo.delete(chatId)
+  }
   if (escolheuEntrega(userText) && (await talvezEnviarFicha(chatId, 'entrega'))) {
     console.log(`ficha: enviada pela entrega escolhida (chatId=${chatId})`)
   }
   // A deadline the shop can hardly make (chamar_equipe "prazo urgente"): the
   // attendant button goes right under Sophia's answer.
-  if (ofertarAtendente.delete(chatId)) {
-    await enviarBotaoAtendente(chatId, 'Se preferir, já fala direto com o nosso atendente pra ver esse prazo:')
-  }
+  ofertarAtendente.delete(chatId)
+  await enviarLinkPendente(chatId)
 }
 
 // 13/12 22h50: o valor saiu três vezes antes do resumo ("fica R$ 25,80",
@@ -8222,9 +8315,12 @@ async function handleWithAIInterno(
       if (Date.now() - desde < 30 * 60 * 1000 && !temMidiaPendente(chatId)) {
         // 14/12: the status comes from the site when the order is this chat's.
         if (await responderAcompanhamento(chatId, userText)) return
-        void avisarEquipe(chatId, pushName, `📦 Acompanhar pedido: ${userText.trim().slice(0, 100)}`, 'acompanhar')
-        const quando = horarioDeAtendimento() ? 'já já te respondem por aqui' : `te respondem por aqui ${proximaAbertura()}`
-        await sendText(chatId, `Prontinho! Passei pra equipe e ${quando} com a situação do seu pedido. 🙂`)
+        const antes = linkAtendenteEm.get(chatId) ?? 0
+        await avisarEquipe(chatId, pushName, `📦 Acompanhar pedido: ${userText.trim().slice(0, 100)}`, 'acompanhar')
+        if ((linkAtendenteEm.get(chatId) ?? 0) === antes) {
+          const quando = horarioDeAtendimento() ? 'já já te respondem por aqui' : `te respondem por aqui ${proximaAbertura()}`
+          await sendText(chatId, `Prontinho! Passei pra equipe e ${quando} com a situação do seu pedido. 🙂`)
+        }
         return
       }
     }
