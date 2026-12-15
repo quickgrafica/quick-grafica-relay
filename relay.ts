@@ -4995,16 +4995,38 @@ function fichaPendente(chatId: string): boolean {
   return !(cliente.fichaEnviadaEm && (cliente.fichaEnviadaV ?? 'quick_ficha_cadastro_v1') === FICHA_FLOW_NOME && Date.now() - cliente.fichaEnviadaEm < FICHA_REENVIO_MS)
 }
 
-async function talvezEnviarFicha(chatId: string, aPedido = false): Promise<boolean> {
+// 15/12 (pedido do dono): a ficha vai sempre que o cliente escolhe motoboy ou
+// Correios (a equipe precisa do endereço pra orçar a entrega e o prazo) e
+// sempre que ele fecha o pedido, mesmo com cadastro. Uma vez por conversa.
+function fichaNestaConversa(chatId: string): boolean {
+  const enviada = clientes[chatId]?.fichaEnviadaEm
+  return !!enviada && Date.now() - enviada < NOVA_CONVERSA_GAP_MS
+}
+// Sent in this conversation and not filled in yet.
+function fichaAguardando(chatId: string): boolean {
+  const c = clientes[chatId]
+  return fichaNestaConversa(chatId) && !(c?.ficha && c.ficha.em >= (c.fichaEnviadaEm ?? 0))
+}
+
+type ModoFicha = 'auto' | 'pedido' | 'entrega' | 'fechamento'
+
+async function talvezEnviarFicha(chatId: string, modoOuPedido: ModoFicha | boolean = 'auto'): Promise<boolean> {
+  const modo: ModoFicha = modoOuPedido === true ? 'pedido' : modoOuPedido === false ? 'auto' : modoOuPedido
+  const aPedido = modo !== 'auto'
   const cliente = clientes[chatId] ?? (aPedido ? tocarCliente(chatId) : undefined)
-  if (!cliente || (!aPedido && !fichaPendente(chatId))) return false
+  if (!cliente || (modo === 'auto' && !fichaPendente(chatId))) return false
+  if ((modo === 'entrega' || modo === 'fechamento') && fichaNestaConversa(chatId)) return false
   const waba = wabaPorNumero.get(splitChat(chatId).phoneId) || WABA_ID
   const flow = waba ? await garantirFichaCadastro(waba) : undefined
   if (!flow?.id || flow.status !== 'PUBLISHED') {
     console.error(`ficha: não enviada (fluxo ${flow?.status ?? 'indisponível'}) chatId=${chatId}`)
     return false
   }
-  const texto = aPedido
+  const texto = modo === 'entrega'
+    ? 'Pra calcular a entrega e o prazo, a gente precisa do seu endereço. Preenche a ficha abaixo, é rapidinho 🙂'
+    : modo === 'fechamento'
+    ? 'Pra finalizar o pedido, preenche a ficha abaixo com os seus dados, é rapidinho 🙂'
+    : aPedido
     ? fichaCompleta(cliente.ficha)
       ? 'Seu cadastro já está completo com a gente 🙂 Se quiser atualizar algum dado, é só preencher a ficha abaixo.'
       : 'Claro! Segue a ficha de cadastro, é rapidinho 🙂'
@@ -5734,7 +5756,9 @@ async function handleWizardTap(chatId: string, id: string, replyTo?: string, pus
       // 14/12 (pedido do dono): um aviso só, completo. Se a ficha de cadastro
       // vai pro cliente, o pedido espera ela voltar (até ESPERA_FICHA_MS) e
       // sai junto com os dados dele.
-      const vaiFicha = fichaPendente(chatId)
+      const jaFoi = fichaNestaConversa(chatId)
+      const aguardando = fichaAguardando(chatId)
+      const vaiFicha = !jaFoi || aguardando
       if (vaiFicha) {
         pedidoEsperandoFicha.set(chatId, { motivo: resumoPedido, pushName, ate: Date.now() + ESPERA_FICHA_MS })
         salvarEspera()
@@ -5752,9 +5776,9 @@ async function handleWizardTap(chatId: string, id: string, replyTo?: string, pus
       novoItemEm.delete(chatId)
       negociacaoPix.delete(chatId)
       inicioItemEm.delete(chatId)
-      const fichaFoi = await talvezEnviarFicha(chatId)
+      const fichaFoi = jaFoi ? false : await talvezEnviarFicha(chatId, 'fechamento')
       const segurado = pedidoEsperandoFicha.get(chatId)
-      if (vaiFicha && !fichaFoi && segurado) {
+      if (vaiFicha && !fichaFoi && !aguardando && segurado) {
         pedidoEsperandoFicha.delete(chatId)
         salvarEspera()
         void avisarEquipe(chatId, pushName, segurado.motivo, 'pedido-fechado')
@@ -7861,6 +7885,16 @@ async function negociarPix(chatId: string, userText: string, seq: number, replyT
   return true
 }
 
+// Motoboy/Uber or Correios chosen (button or a short typed answer).
+function escolheuEntrega(texto: string): boolean {
+  if (texto.length > 80) return false
+  return texto.split('\n').some((l) => {
+    const t = l.replace(/^\[menu\]\s*/i, '').trim()
+    return /^(entrega por motoboy\/uber|motoboy\/uber|envio pelos correios|correios)$/i.test(t) ||
+      /^(por |pelo |pelos |via |de )?(motoboy|uber|correios|sedex)\b.{0,20}$/i.test(t)
+  })
+}
+
 // "Tem ficha pra preencher?", "quero me cadastrar", "atualizar meu cadastro":
 // a ficha vai na hora, sem IA (14/12 21h45 a Sophia disse que não havia ficha).
 const PEDIU_FICHA = /(tem|manda|me (manda|envia|passa)|envia|quero|pode mandar)\b.{0,25}\bficha\b(?!.{0,15}\barte)|\bficha (de|do|pra|para) (cadastro|preencher)|(fazer|atualizar|completar|preencher) (o |meu |um )?cadastro|me cadastrar/i
@@ -7873,6 +7907,9 @@ async function handleWithAI(chatId: string, wamid: string, userText: string, seq
   }
   ofertarAtendente.delete(chatId)
   await handleWithAIInterno(chatId, wamid, userText, seq, pushName)
+  if (escolheuEntrega(userText) && (await talvezEnviarFicha(chatId, 'entrega'))) {
+    console.log(`ficha: enviada pela entrega escolhida (chatId=${chatId})`)
+  }
   // A deadline the shop can hardly make (chamar_equipe "prazo urgente"): the
   // attendant button goes right under Sophia's answer.
   if (ofertarAtendente.delete(chatId)) {
