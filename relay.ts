@@ -1975,6 +1975,10 @@ const SEARCH_INTENTS: Array<{ when: RegExp; add: string; weight?: number }> = [
   // otherwise tie with the one product that actually does RFID.
   { when: /aproxima|rfid|nfc|cartao de acesso|controle de acesso/, add: 'aproximacao', weight: 1 },
   { when: /xerox|copias?\b|folhas? solt|folhas? avuls|imprimir (um |o )?(documento|arquivo)/, add: 'folhas avulsas' },
+  // 15/12: "impressão em papel couchê 300g frente e verso" virou cardápio, e o
+  // cliente teve que dizer "não quero um cardápio". Impressão em papel, sem
+  // nome de produto, é folha avulsa.
+  { when: /^(?!.*cardapio).*(impress(ao|oes) (em|no|de) (papel|couche|offset|sulfite)|(so|apenas) (uma |a )?impress(ao|oes)|impress(ao|oes) (simples|frente e verso))/, add: 'folhas avulsas', weight: 1 },
   { when: /display|totem de mesa/, add: 'display' },
   { when: /porta.?banner|suporte (de|para|pra) banner|cavalete|tripe/, add: 'porta banner' },
   { when: /estrutura|trelica|box truss/, add: 'estrutura modular backdrop' },
@@ -7807,6 +7811,66 @@ function semPrecoAntesDoResumo(chatId: string, texto: string, userText: string, 
   return novo
 }
 
+// 15/12: em conversa de anúncio a Sophia se apresentava e a IA cumprimentava
+// de novo logo depois ("Olá, Laila, tudo bem?"), e às vezes esse cumprimento
+// tomava o lugar da pergunta do produto. Se a Sophia já falou nesta conversa,
+// o cumprimento do começo da resposta sai.
+const OUTRA_COISA = /^(outra coisa|outra necessidade|outra op[cç][aã]o|outra)$/i
+const PERGUNTA_DIRETA = /\b(demora|quanto tempo|prazo|quantidade minima|menor quantidade|minimo|quanto custa|quanto (fica|sai)|qual (e )?(o )?(valor|preco))\b/
+const SAUDACAO_INICIO = /^(ol[aá]+|oi+e?|bom dia|boa tarde|boa noite|e a[ií])(?=[\s,!.?])([^.!?\n]{0,60})[!?.]+\s*/i
+const BOAS_VINDAS = /^que bom (que voc[eê] (chegou|veio|entrou|nos procurou)[^.!?\n]{0,40}|(te )?(ver|falar)[^.!?\n]{0,30})[!.]+\s*/i
+function semSaudacaoRepetida(chatId: string, texto: string, seq: number): string {
+  const ini = inicioDaConversa(chatId, seq)
+  const jaFalou = log.some((e) => e.chatId === chatId && e.direction === 'out' && (e.seq ?? 0) < seq && e.timestamp >= ini)
+  if (!jaFalou) return texto
+  let novo = texto.trimStart()
+  const m = novo.match(SAUDACAO_INICIO)
+  if (!m) return texto
+  // Só cumprimento: "Olá, Laila, tudo bem?" ou "Oi, Laila!". "Boa tarde, qual
+  // tamanho você precisa?" fica como está.
+  const resto = normalize(m[2]).replace(/[^a-z\s]/g, ' ').trim()
+  const palavras = resto ? resto.split(/\s+/) : []
+  const soCumprimento =
+    (/tudo (bem|bom|certo|otimo)|como (vai|voce esta)/.test(resto) && palavras.length <= 8) ||
+    (palavras.length <= 2 && !m[0].includes('?'))
+  if (!soCumprimento) return texto
+  novo = novo.slice(m[0].length)
+  novo = novo.replace(BOAS_VINDAS, '')
+  novo = novo.trimStart()
+  if (!novo) novo = 'Em que posso te ajudar hoje? 😊'
+  else novo = novo.charAt(0).toUpperCase() + novo.slice(1)
+  console.log(`ai: cumprimento repetido tirado da resposta (chatId=${chatId})`)
+  return novo
+}
+
+// 15/12: o cliente disse que a arte "está em confecção" e, dois minutos
+// depois, a Sophia perguntou de novo "Você já tem a arte pronta?". A resposta
+// sobre a arte vale pra conversa toda.
+const PERGUNTA_ARTE = /tem (a |sua )?arte|arte (j[aá] )?(est[aá] )?pront|arte pronta/i
+function arteRespondida(chatId: string, seq: number): string | undefined {
+  const ini = inicioDaConversa(chatId, seq)
+  const doChat = log.filter((e) => e.chatId === chatId && (e.seq ?? 0) < seq && e.timestamp >= ini)
+  for (let i = doChat.length - 1; i >= 0; i--) {
+    const e = doChat[i]
+    if (e.direction !== 'out' || !PERGUNTA_ARTE.test(e.text)) continue
+    const resposta = doChat.slice(i + 1).find((x) => x.direction === 'in' && !/^\[(rea[cç][aã]o|localiza)/.test(x.text))
+    if (resposta) return resposta.text.replace(/^\[menu\]\s*/i, '').trim()
+  }
+  return undefined
+}
+function semPerguntaDeArteRepetida(chatId: string, texto: string, seq: number): string {
+  if (!PERGUNTA_ARTE.test(texto) || !arteRespondida(chatId, seq)) return texto
+  const novo = texto
+    .split('\n')
+    .map((linha) => linha.split(/(?<=[.!?])\s+/).filter((f) => !(/\?\s*$/.test(f.trim()) && PERGUNTA_ARTE.test(f))).join(' '))
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+  if (novo === texto.trim() || !novo) return texto
+  console.log(`ai: pergunta da arte já respondida tirada da resposta (chatId=${chatId})`)
+  return novo
+}
+
 // One question per message (asked on 13/12). On 14/12 the backdrop came as
 // "Qual tamanho? E quantas unidades?" in plain text, with no buttons. The
 // second question waits for the answer to the first; a single question that
@@ -8029,6 +8093,20 @@ async function handleWithAIInterno(
       }
     }
   }
+  // 15/12: "Outra coisa" numa lista de opções levou a "é pra presente, festa,
+  // divulgação ou outra coisa?" — outra lista genérica, e o cliente sumiu.
+  // Pede com as palavras dele.
+  {
+    const linhas = userText.split('\n').map((l) => l.replace(/^\[menu\]\s*/i, '').trim()).filter(Boolean)
+    const antes = ultimaSaidaAntes(chatId, seq)
+    if (linhas.length && linhas.every((l) => OUTRA_COISA.test(l)) && antes && /\[[^\]]+\]|\n\s*•/.test(antes.text)) {
+      const sent = await sendText(chatId, 'Me conta com suas palavras o que você tem em mente, que eu vejo como a gente faz pra você. 😊')
+      if (sent.ok) {
+        console.log(`ai: "outra coisa" — pede com as palavras do cliente sem chamar a IA (chatId=${chatId})`)
+        return
+      }
+    }
+  }
   if (comecaItemNovo(chatId, userText, seq)) {
     guardarItemDoPedido(chatId, seq)
     novoItemEm.set(chatId, Date.now())
@@ -8124,7 +8202,11 @@ async function handleWithAIInterno(
   {
     const abertura = carrosselDeAbertura(userText)
     const itemNovo = novoItemRecente(chatId)
-    const inicioDeItem = (buildHistory(chatId, seq).length <= 2 || itemNovo) && !anuncioContext(chatId) && !temMidiaPendente(chatId)
+    // 15/12: "demora quanto tempo e qual a menor quantidade?" recebeu a lista
+    // de usos do adesivo, sem resposta. Pergunta direta vai pra IA responder.
+    const perguntaDireta = PERGUNTA_DIRETA.test(normalize(userText))
+    if (perguntaDireta && abertura) console.log(`ai: pergunta direta — sem filtro nem carrossel de abertura (chatId=${chatId})`)
+    const inicioDeItem = (buildHistory(chatId, seq).length <= 2 || itemNovo) && !anuncioContext(chatId) && !temMidiaPendente(chatId) && !perguntaDireta
     const atalho = inicioDeItem ? atalhoPanfleto(userText) : undefined
     if (atalho) {
       novoItemEm.delete(chatId)
@@ -8251,6 +8333,13 @@ async function handleWithAIInterno(
         text: `Prazo já respondido pelo cliente nesta conversa: "${prazo}". Não pergunte o prazo de novo, nem para item novo; se ele disse que é urgente e ainda não deu o dia, pergunte só o dia.`,
       })
     }
+    const arte = arteRespondida(chatId, seq)
+    if (arte) {
+      extras.push({
+        type: 'text',
+        text: `Arte já respondida pelo cliente nesta conversa: "${arte.slice(0, 120)}". Não pergunte da arte de novo.`,
+      })
+    }
     const anuncio = anuncioContext(chatId)
     if (anuncio) extras.push({ type: 'text', text: anuncio })
     const system = extras.length ? [...base, ...extras] : base
@@ -8307,6 +8396,8 @@ async function handleWithAIInterno(
       if (toolUses.length === 0) {
         replyText = cortada ? semFraseCortada(textOf(response.content)) : textOf(response.content)
         replyText = semPrecoAntesDoResumo(chatId, replyText, userText)
+        replyText = semSaudacaoRepetida(chatId, replyText, seq)
+        replyText = semPerguntaDeArteRepetida(chatId, replyText, seq)
         // 14/12 21h43: os 1.000 folders sumiram do resumo (o Haiku não seguiu
         // a lista de itens guardados) e o pedido fechou só com o cartão. O
         // resumo que deixa de fora um item guardado volta pra ser refeito,
