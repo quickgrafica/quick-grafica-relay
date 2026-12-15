@@ -1182,6 +1182,11 @@ function precoFolha(e: CatalogEntry, folhas: number): number {
 }
 function calcularRevistaFolha(larguraCm: number, alturaCm: number, paginas: number, quantidade: number, gramasMiolo: number, gramasCapa: number | undefined, cores: string): string {
   if (!(quantidade > 0) || !(paginas > 0)) return 'Faltam páginas ou quantidade. Pergunte ao cliente antes de calcular.'
+  // 15/12: livro só sai como revista, com dobra e grampo; a capa pode ser
+  // mais grossa, no máximo couchê 170g.
+  if (gramasCapa && gramasCapa > 170) {
+    return 'A capa mais grossa que a gente faz é couchê 170g. Ofereça a capa em 170g e calcule com ela.'
+  }
   if (quantidade > 30) {
     return 'Acima de 30 revistas a Quick terceiriza. Não calcule por folha avulsa: diga que vai passar para o atendente fazer o orçamento e use chamar_equipe.'
   }
@@ -3046,7 +3051,7 @@ const AI_TOOLS: Anthropic.Messages.Tool[] = [
         paginas: { type: 'number', description: 'Total de páginas, contando capa.' },
         quantidade: { type: 'number' },
         gramas_miolo: { type: 'number', description: 'Gramatura do couchê do miolo (90, 115, 150, 170, 250 ou 300).' },
-        gramas_capa: { type: 'number', description: 'Só se a capa for de outra gramatura.' },
+        gramas_capa: { type: 'number', description: 'Só se a capa for de outra gramatura. No máximo 170.' },
         cores: { type: 'string', description: 'Sempre "4x4": revista é impressa frente e verso.' },
       },
       required: ['largura_cm', 'altura_cm', 'paginas', 'quantidade', 'gramas_miolo'],
@@ -7216,6 +7221,10 @@ function semFraseCortada(text: string): string {
 // "Oi", "olá, tudo bem?", "bom dia!", "boa tarde Sophia" — a greeting and
 // nothing else. Anything with a request in it ("oi, quero banner") is not one.
 const SAUDACAO = /^(oi+e?|ol[aá]+|opa|e a[ií]|eai|hey|hello|hi|bom dia|boa tarde|boa noite|tudo bem|td bem|tudo bom|como vai|sophia|quick|gr[aá]fica|pessoal|amig[oa]|moc[ao])$/
+// The whole message must be the ad's generic text; "vi o anúncio do banner,
+// quanto custa?" names a product and goes on as usual.
+const MENSAGEM_PADRAO_ANUNCIO = /^(?=.*(anuncio|interesse|informac))(ola|oi|bom dia|boa tarde|boa noite)?[\s!,.]*(?=\S)((vi (seu|o) anuncio|tenho interesse)[\s,.!]*(e )?)?(((gostaria|queria|quero)( de)? )?(saber )?mais informac(ao|oes)( sobre (os produtos|o produto|isso|esse produto|o anuncio))?)?[\s!.]*$/
+
 function ehSaudacao(texto: string): boolean {
   const partes = normalize(texto)
     .replace(/[^a-z\s]/g, ' ')
@@ -8240,7 +8249,10 @@ async function handleWithAIInterno(
   // customer came from an ad (Sophia opens with the ad's product) or sent a file.
   const apresentar = apresentarSophia.delete(chatId)
   const nomeCliente = primeiroNome(clientes[chatId]?.nome || pushName)
-  if (ehSaudacao(userText) && (buildHistory(chatId, seq).length === 0 || conversaParada(chatId, seq)) && !anuncioContext(chatId) && !temMidiaPendente(chatId)) {
+  // 15/12: the ad's ready-made message ("Vi seu anúncio e gostaria de mais
+  // informações") gets the same greeting with the three buttons.
+  const abreAnuncio = MENSAGEM_PADRAO_ANUNCIO.test(normalize(userText).trim())
+  if ((ehSaudacao(userText) || abreAnuncio) && (buildHistory(chatId, seq).length === 0 || conversaParada(chatId, seq)) && (!anuncioContext(chatId) || abreAnuncio) && !temMidiaPendente(chatId)) {
     const nome = nomeCliente
     const t = normalize(userText)
     const abre = /bom dia/.test(t) ? 'Bom dia' : /boa tarde/.test(t) ? 'Boa tarde' : /boa noite/.test(t) ? 'Boa noite' : 'Olá'
