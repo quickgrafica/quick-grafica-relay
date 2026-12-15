@@ -6307,9 +6307,19 @@ function fotoDeOutroProduto(url: string, titulo: string): string | undefined {
   return undefined
 }
 
+// 15/12: "Folha Adesivo Personalizado" is "Adesivo Personalizado" on the site,
+// so the catalog lookup found no photo and the customer got only buttons. The
+// owner wants a picture whenever a product is chosen: these products use the
+// photo of their own page on the site.
+const FOTOS_FIXAS: Record<string, string> = {
+  [chaveTitulo('Folha Adesivo Personalizado')]:
+    'https://upload.imprimastore.net/cdn-cgi/image/width=600/file/storage1-files-imprimastore/quickgrafica/produtos/principal/1761620400/1198167687-adesivo-por-folha-2020.jpg',
+}
+
 async function imagemDoProduto(titulo: string): Promise<string | undefined> {
   const chave = chaveTitulo(titulo)
   if (!chave) return undefined
+  if (FOTOS_FIXAS[chave]) return FOTOS_FIXAS[chave]
   if (imagemCache.has(chave)) return imagemCache.get(chave) ?? undefined
   const comApi = CATALOG_ENTRIES.filter((e) => e.api)
   let lista = comApi.filter((e) => chaveTitulo(e.api!.titulo) === chave)
@@ -8434,7 +8444,7 @@ async function handleWithAIInterno(
       const sent = await sendText(chatId, texto)
       if (!sent.ok) console.error('ai: send failed:', sent.data)
     }
-    if (!(await enviarBotaoAtendente(chatId, 'Se preferir falar com alguém da nossa equipe, é só tocar abaixo que você vai direto pro WhatsApp do atendente.'))) {
+    if (!(await enviarBotaoAtendente(chatId, 'Prefere falar com alguém da nossa equipe?'))) {
       await sendText(chatId, 'Se preferir falar com alguém da nossa equipe, é só pedir. 😊')
     }
     return
