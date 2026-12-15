@@ -2685,7 +2685,7 @@ function quoteSheetStickers(
 
   const unit = tier.price + extra
   // 15/12: a folha comum também tem revestimento (sem, laminação brilho ou
-  // fosca). Os totais vêm prontos, como nos produtos próprios.
+  // fosca). Os totais vêm prontos, mas só valem se o cliente pedir.
   const laminacoes = sheetLaminations()
     .filter((l) => l.extra > 0)
     .map((l) => `${l.name} ${brl((unit + l.extra) * folhas)}`)
@@ -2697,7 +2697,8 @@ function quoteSheetStickers(
     `- Faixa para ${folhas} folha(s): ${tier.min}-${tier.max} folhas a ${brl(tier.price)}/folha` +
       (extra ? ` + ${brl(extra)} de ${materialName} = ${brl(unit)}/folha` : ''),
     `- TOTAL: ${brl(unit * folhas)} (sem laminação)`,
-    laminacoes.length ? `- Com laminação, o total passa a ser: ${laminacoes.join('; ')}` : '',
+    // 15/12: laminação só se o cliente pedir (é trabalhosa de fazer).
+    laminacoes.length ? `- Só se o CLIENTE PEDIR laminação (não ofereça nem pergunte): ${laminacoes.join('; ')}` : '',
     fechamentoAdesivo(quantidade),
     material ? '' : `- O cliente ainda não escolheu material; este total usa "${materialName}". Materiais reais: ${materialList()}`,
   ]
@@ -7439,7 +7440,17 @@ function primeiroNome(nome?: string): string {
 // carousel (asked by the owner): cartão and panfleto pick a price range here,
 // with no model call. Banner, botton and small families go straight to the
 // carousel, since customers do not know the banner names apart.
-type GrupoTriagem = { titulo: string; descricao?: string; valor: string; modelos: string[]; pergunta?: string }
+type GrupoTriagem = {
+  titulo: string
+  descricao?: string
+  valor: string
+  modelos: string[]
+  pergunta?: string
+  // Um produto só: manda a foto dele e segue como um modelo tocado no carrossel.
+  produto?: string
+  // Legenda diferente pra um modelo dentro deste grupo.
+  descricoes?: Record<string, string>
+}
 const CARROSSEL_ABERTURA: Array<{
   re: RegExp
   pergunta: string
@@ -7459,33 +7470,52 @@ const CARROSSEL_ABERTURA: Array<{
       { titulo: 'Folder 2 Dobras 90g', produto: 'Folder 2 Dobras - Promocional', descricao: 'Papel 90g, duas dobras' },
       { titulo: 'Folder 2 Dobras 115g', produto: 'Folder 2 Dobras - Tradicional', descricao: 'Papel 115g, duas dobras' },
     ],
-    // Asked on 14/12: the kind first (promocional, mais nobre, com dobra),
-    // then the paper. "Mais nobre" goes step by step (PANFLETO_NOBRE).
+    // 15/12 (pedido do dono): os cinco tipos de uma vez, como no site, com o
+    // papel de legenda. Premium segue passo a passo (PASSOS_PANFLETO); com
+    // dobra mostra os folders e também o Promocional e o Tradicional, que têm
+    // dobra como acabamento.
     triagem: {
       pergunta: 'Qual panfleto você procura?',
       grupos: [
         {
           titulo: 'Promocional',
-          descricao: 'Pra distribuir em quantidade',
-          valor: 'Quero um panfleto promocional',
-          modelos: ['Promocional', 'Tradicional'],
-          pergunta:
-            'Pra distribuir temos dois papéis: o *Promocional* (90g), mais fininho e o mais em conta, e o *Tradicional* (115g), um pouco mais encorpado. Qual você prefere?',
+          descricao: 'Couchê 90g',
+          valor: 'Quero o panfleto Promocional, couchê 90g',
+          modelos: [],
+          produto: 'Panfletos, Flyers e Folhetos - Promocional',
         },
-        { titulo: 'Mais nobre', descricao: 'Couchê 150g ou fosco 170g', valor: 'Quero um panfleto mais nobre', modelos: [] },
+        {
+          titulo: 'Tradicional',
+          descricao: 'Couchê 115g',
+          valor: 'Quero o panfleto Tradicional, couchê 115g',
+          modelos: [],
+          produto: 'Panfletos, Flyers e Folhetos - Tradicional',
+        },
+        { titulo: 'Premium', descricao: 'Couchê 150g ou 170g', valor: 'Quero um panfleto mais nobre', modelos: [] },
+        {
+          titulo: 'Com verniz localizado',
+          descricao: 'Couchê fosco 170g',
+          valor: 'Quero o panfleto com verniz localizado, couchê fosco 170g',
+          modelos: [],
+          produto: 'Panfleto Premium - Verniz Localizado',
+        },
         {
           titulo: 'Com dobra',
-          descricao: 'Folder com 1 ou 2 dobras',
+          descricao: 'Couchê 90g e 115g',
           valor: 'Quero um panfleto com dobra',
-          modelos: ['Folder 1 Dobra 90g', 'Folder 1 Dobra 115g', 'Folder 2 Dobras 90g', 'Folder 2 Dobras 115g'],
+          modelos: ['Promocional', 'Tradicional', 'Folder 1 Dobra 90g', 'Folder 1 Dobra 115g', 'Folder 2 Dobras 90g', 'Folder 2 Dobras 115g'],
+          descricoes: {
+            Promocional: 'Couchê 90g, com dobra no acabamento',
+            Tradicional: 'Couchê 115g, com dobra no acabamento',
+          },
           pergunta:
-            'Com dobra temos o folder pronto, com 1 ou 2 dobras, no papel 90g ou 115g. Se quiser um papel mais nobre com dobra, é só me dizer. Qual você prefere?',
+            'Com dobra temos o folder pronto, com 1 ou 2 dobras, e também o Promocional (90g) e o Tradicional (115g) com a dobra no acabamento. Se quiser um papel mais nobre com dobra, é só me dizer. Qual você prefere?',
         },
       ],
     },
   },
   {
-    re: /banner|baner/i,
+    re: /\bbanner|\bbaner/i,
     pergunta: 'Qual modelo de banner você precisa?',
     opcoes: [
       { titulo: 'Banner', produto: 'Banner', descricao: 'Com bastão e cordinha' },
@@ -7597,11 +7627,23 @@ function materiaisDaFolha(texto: string): Array<{ titulo: string; descricao: str
 function triagemAdesivo(texto: string): boolean {
   return !/\d/.test(texto) && TRIAGEM_ADESIVO.re.test(texto) && !TRIAGEM_ADESIVO.ja.test(texto)
 }
+function grupoDeProdutoUnico(texto: string): GrupoTriagem | undefined {
+  const t = texto.trim()
+  for (const fam of CARROSSEL_ABERTURA) {
+    const g = fam.triagem?.grupos.find((x) => x.produto && x.valor === t)
+    if (g) return g
+  }
+  return undefined
+}
 function respostaDeTriagem(texto: string): { pergunta: string; opcoes: Array<{ titulo: string; produto: string; descricao: string }> } | undefined {
   const t = texto.trim()
   for (const fam of CARROSSEL_ABERTURA) {
     const g = fam.triagem?.grupos.find((x) => x.valor === t)
-    if (g) return { pergunta: g.pergunta ?? fam.pergunta, opcoes: fam.opcoes.filter((o) => g.modelos.includes(o.titulo)) }
+    if (g)
+      return {
+        pergunta: g.pergunta ?? fam.pergunta,
+        opcoes: fam.opcoes.filter((o) => g.modelos.includes(o.titulo)).map((o) => ({ ...o, descricao: g.descricoes?.[o.titulo] ?? o.descricao })),
+      }
   }
   return undefined
 }
@@ -7626,7 +7668,7 @@ const PANFLETO_PREMIUM = 'Panfletos, Flyers e Folhetos - Premium'
 const PASSOS_PANFLETO: Record<string, { foto?: string; pergunta: string; opcoes: Array<{ titulo: string; descricao?: string; valor: string }> }> = {
   'Quero um panfleto mais nobre': {
     foto: PANFLETO_PREMIUM,
-    pergunta: 'No mais nobre temos dois papéis: o *couchê 150g* e o *couchê fosco 170g*, mais encorpado. Qual você prefere?',
+    pergunta: 'No Premium temos dois papéis: o *couchê 150g* e o *couchê fosco 170g*, mais encorpado. Qual você prefere?',
     opcoes: [
       { titulo: 'Couchê 150g', descricao: 'Encorpado, com brilho natural', valor: 'Panfleto mais nobre, couchê 150g' },
       { titulo: 'Couchê fosco 170g', descricao: 'Mais encorpado, fosco', valor: 'Panfleto mais nobre, couchê fosco 170g' },
@@ -8459,11 +8501,19 @@ async function handleWithAIInterno(
     await sendText(chatId, /urgente/i.test(userText) ? 'Entendi! Pra qual dia você precisa? 📅' : 'Pode me dizer o dia? 📅')
     return
   }
+  // 15/12: um tipo de panfleto escolhido na lista (um produto só) recebe a
+  // foto do produto e segue como um modelo tocado no carrossel.
+  const grupoUnico = grupoDeProdutoUnico(userText)
+  if (grupoUnico?.produto) {
+    console.log(`ai: tipo escolhido na lista — foto de "${grupoUnico.produto}" sem chamar a IA (chatId=${chatId})`)
+    turnosSessao.set(chatId, { n: AI_TURNOS_INICIO, at: Date.now() })
+    await enviarFotoProduto(chatId, grupoUnico.produto)
+  }
   // Tapped a model in the opening carousel: the deadline comes next (asked
   // on 13/12), unless it was already said or this item joins an order that
   // has one.
   if (
-    (CARROSSEL_ABERTURA.some((f) => f.opcoes.some((o) => o.produto === userText.trim())) || PANFLETO_FOLHAS.has(userText.trim())) &&
+    (CARROSSEL_ABERTURA.some((f) => f.opcoes.some((o) => o.produto === userText.trim())) || PANFLETO_FOLHAS.has(userText.trim()) || !!grupoUnico) &&
     !itensDoPedidoContext(chatId) &&
     !log.some((e) => e.chatId === chatId && e.direction === 'in' && (e.seq ?? 0) < seq && e.timestamp >= inicioDaConversa(chatId, seq) && PRAZO_NA_CONVERSA.test(e.text))
   ) {
