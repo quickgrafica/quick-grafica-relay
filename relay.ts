@@ -7489,10 +7489,11 @@ const TRIAGEM_ADESIVO = {
   pergunta: 'Pra que você vai usar o adesivo?',
   opcoes: [
     { titulo: 'Embalagem/produto', descricao: 'Lugar seco, sem contato com água', valor: 'Vou usar o adesivo em embalagem ou produto, em lugar seco' },
-    { titulo: 'Vai molhar', descricao: 'Geladeira, garrafa, área externa', valor: 'O adesivo vai ter contato com água ou umidade' },
+    { titulo: 'Vai molhar', descricao: 'Geladeira, área externa', valor: 'O adesivo vai ter contato com água ou umidade' },
     { titulo: 'Algo que se destaque', descricao: 'Metalizado, transparente, dourado', valor: 'Quero um adesivo que se destaque, com brilho ou efeito' },
     { titulo: 'Recortado, sem fundo', descricao: 'Só a arte em vinil, recortada', valor: 'Quero adesivo recortado em vinil, sem fundo (Adesivo Metro Quadrado - Plotter de Recorte)' },
-    { titulo: 'Copo, garrafa (DTF)', descricao: 'DTF UV pra objeto, ou DTF pra roupa', valor: 'Quero adesivo DTF (DTF UV pra copo, garrafa e objeto, ou DTF Têxtil pra roupa)' },
+    { titulo: 'Copo ou garrafa', descricao: 'Vinil à prova d\'água ou DTF UV', valor: 'O adesivo é pra copo ou garrafa' },
+    { titulo: 'Roupa ou tecido (DTF)', descricao: 'DTF Têxtil, aplicado com calor', valor: 'Quero adesivo DTF Têxtil pra roupa ou tecido' },
     { titulo: 'Vitrine ou vidro', valor: 'O adesivo é pra vitrine ou vidro' },
     { titulo: 'Parede ou chão', valor: 'O adesivo é pra parede ou chão' },
     { titulo: 'Carro ou área grande', valor: 'O adesivo é pra carro ou área grande' },
@@ -7514,11 +7515,23 @@ const MATERIAIS_FOLHA: Record<string, { titulo: string; descricao: string }> = {
   vt: { titulo: 'Vinil transparente', descricao: 'Sem fundo, aparece o que está atrás' },
   vm: { titulo: 'Vinil metalizado', descricao: 'Efeito prata que chama atenção' },
 }
-const MATERIAIS_POR_USO: Record<string, string[]> = {
-  [TRIAGEM_ADESIVO.opcoes[0].valor]: ['pb', 'pf', 'co'],
-  [TRIAGEM_ADESIVO.opcoes[1].valor]: ['vb', 'vf', 'vt'],
-  [TRIAGEM_ADESIVO.opcoes[8].valor]: ['pb', 'pf', 'co', 'vb', 'vf', 'vt', 'vm'],
+const usoAdesivo = (titulo: string): string => TRIAGEM_ADESIVO.opcoes.find((o) => o.titulo === titulo)!.valor
+// 15/12: pra copo, a maioria escolhe o vinil (à prova d'água, mais em conta e
+// pronto mais rápido). O DTF UV vem por último, como a opção de alto padrão.
+const USO_COPO = usoAdesivo('Copo ou garrafa')
+const DTF_UV_COPO = {
+  titulo: 'DTF UV (alto relevo)',
+  descricao: 'Com verniz e relevo, dura mais, custo maior',
+  valor: 'Quero adesivo DTF UV pro copo ou garrafa',
 }
+const MATERIAIS_POR_USO: Record<string, string[]> = {
+  [usoAdesivo('Embalagem/produto')]: ['pb', 'pf', 'co'],
+  [usoAdesivo('Vai molhar')]: ['vb', 'vf', 'vt'],
+  [USO_COPO]: ['vb', 'vf', 'vt', 'vm'],
+  [usoAdesivo('Ainda não sei')]: ['pb', 'pf', 'co', 'vb', 'vf', 'vt', 'vm'],
+}
+// Cliente que já chega dizendo "adesivo pra copo" pula a pergunta do uso.
+const ADESIVO_COPO_RE = /\bcopos?\b|garrafa|squeeze|caneca|tumbler|garrafinha/i
 // 14/12: nem todo adesivo é a folha. "Algo que se destaque" mostra os
 // produtos próprios em carrossel (metalizado e transparente com tinta branca,
 // hotstamping); recorte e DTF seguem pra IA com o produto já nomeado.
@@ -7534,10 +7547,11 @@ const ADESIVO_DESTAQUE = {
 function materiaisDaFolha(texto: string): Array<{ titulo: string; descricao: string; valor: string }> | undefined {
   const chaves = MATERIAIS_POR_USO[texto.trim()]
   if (!chaves) return undefined
-  return chaves.map((k) => ({
+  const materiais = chaves.map((k) => ({
     ...MATERIAIS_FOLHA[k],
     valor: `Adesivo na ${FOLHA_ADESIVO}, material ${MATERIAIS_FOLHA[k].titulo.toLowerCase()}`,
   }))
+  return texto.trim() === USO_COPO ? [...materiais, DTF_UV_COPO] : materiais
 }
 function triagemAdesivo(texto: string): boolean {
   return !/\d/.test(texto) && TRIAGEM_ADESIVO.re.test(texto) && !TRIAGEM_ADESIVO.ja.test(texto)
@@ -8475,13 +8489,25 @@ async function handleWithAIInterno(
     return
   }
   {
-    const materiais = materiaisDaFolha(userText)
+    const pediuCopo =
+      triagemAdesivo(userText) && ADESIVO_COPO_RE.test(userText) &&
+      (buildHistory(chatId, seq).length <= 2 || novoItemRecente(chatId)) &&
+      !anuncioContext(chatId) && !temMidiaPendente(chatId) && !PERGUNTA_DIRETA.test(normalize(userText))
+    if (pediuCopo) novoItemEm.delete(chatId)
+    const materiais = materiaisDaFolha(pediuCopo ? USO_COPO : userText)
     if (materiais) {
-      console.log(`ai: adesivo pela ${FOLHA_ADESIVO} — foto e ${materiais.length} materiais sem chamar a IA (chatId=${chatId})`)
+      const copo = pediuCopo || userText.trim() === USO_COPO
+      console.log(`ai: adesivo pela ${FOLHA_ADESIVO}${copo ? ' (copo)' : ''} — foto e ${materiais.length} materiais sem chamar a IA (chatId=${chatId})`)
       turnosSessao.set(chatId, { n: AI_TURNOS_INICIO, at: Date.now() })
+      if (pediuCopo && apresentar) {
+        const r = await sendText(chatId, fraseApresentacao(nomeCliente))
+        if (!r.ok) console.error('ai: send failed:', r.data)
+      }
       await enviarFotoProduto(chatId, FOLHA_ADESIVO)
       await sendAiOptions(chatId, {
-        pergunta: 'Pra esse uso, indico estes materiais. O formato (redondo, quadrado ou no contorno da arte) sai do corte, do jeito que você quiser. Qual material você prefere?',
+        pergunta: copo
+          ? 'Pra copo, o mais pedido é o vinil: é à prova d\'água, mais em conta e fica pronto mais rápido. O DTF UV tem verniz e alto relevo, é mais durável, mas custa mais por ser um material de alto padrão. Qual você prefere?'
+          : 'Pra esse uso, indico estes materiais. O formato (redondo, quadrado ou no contorno da arte) sai do corte, do jeito que você quiser. Qual material você prefere?',
         opcoes: materiais,
       })
       return
