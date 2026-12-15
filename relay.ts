@@ -5490,6 +5490,45 @@ function partesDoAviso(
 // The attendant's WhatsApp as a button that opens the chat there (asked on
 // 13/12). WhatsApp sends one link button per message, with no reply buttons
 // beside it. Falls back to plain text with the link when refused.
+// 15/12 (pedido do dono): "Falar com atendente" leva direto pro WhatsApp do
+// atendente, e a Sophia só agradece. Quem pede logo no começo, sem conversa
+// nenhuma, não gera aviso pra equipe; quem já montou alguma coisa gera o
+// relatório, como antes.
+const PEDIU_ATENDENTE = /^(oi|ol[aá]|bom dia|boa tarde|boa noite)?[\s,!.]*(eu )?(quero|queria|gostaria de|preciso|posso|pode me passar|me passa|me transfere|tem como)?\s*(falar|conversar|ser atendid[oa])?\s*(com|pra|pro|para|por)?\s*(um|uma|o|a|algum|alguma)?\s*(atendente|humano|pessoa|algu[eé]m da equipe|vendedor|vendedora)[\s?!.]*$/i
+function teveConversa(chatId: string): boolean {
+  const ini = inicioDaConversa(chatId, Number.MAX_SAFE_INTEGER)
+  return log.some(
+    (e) =>
+      e.chatId === chatId &&
+      e.direction === 'in' &&
+      e.timestamp >= ini &&
+      !ehSaudacao(e.text) &&
+      !PEDIU_ATENDENTE.test(e.text.trim()) &&
+      !/^(\[menu\] (Falar com atendente|Montar pedido agora|Acompanhar pedido)|🙋|🛒)/.test(e.text.trim()),
+  )
+}
+async function mandarParaAtendente(chatId: string, replyTo?: string, pushName?: string): Promise<void> {
+  const comConversa = teveConversa(chatId)
+  const dentro = horarioDeAtendimento()
+  const foi = await enviarBotaoAtendente(
+    chatId,
+    dentro
+      ? 'Prontinho! É só tocar no botão abaixo que você vai direto pro WhatsApp do nosso atendente. Obrigada por falar comigo, e se precisar de qualquer coisa, é só me chamar aqui. 😊'
+      : `Prontinho! É só tocar no botão abaixo que você vai direto pro WhatsApp do nosso atendente. ${emRecesso() ? 'Estamos em férias coletivas, e ele' : 'Agora estamos fora do horário, e ele'} responde ${proximaAbertura()}. Obrigada por falar comigo, e se precisar de qualquer coisa, é só me chamar aqui. 😊`,
+    replyTo,
+  )
+  if (!foi) {
+    const quando = dentro
+      ? 'alguém te responde por aqui mesmo'
+      : `${emRecesso() ? 'estamos em férias coletivas, e' : 'agora estamos fora do horário, e'} eles te respondem por aqui ${proximaAbertura()}`
+    await sendText(chatId, `Claro! Já avisei a equipe e ${quando}. Se quiser adiantar, pode deixar sua dúvida escrita que eles já leem junto. 🙂`, replyTo)
+  }
+  logMessage({ direction: 'in', chatId, text: '🙋 Cliente pediu para falar com a equipe', timestamp: Date.now() })
+  // Sem link (o aviso é o único jeito de a equipe saber) ou com conversa: avisa.
+  if (comConversa || !foi) await avisarEquipe(chatId, pushName)
+  else console.log(`atendente: ${chatId} pediu no começo da conversa — foi direto pro link, sem aviso pra equipe`)
+}
+
 async function enviarBotaoAtendente(chatId: string, texto: string, replyTo?: string): Promise<boolean> {
   if (!ATENDENTE_WHATSAPP) return false
   const url = `https://wa.me/${ATENDENTE_WHATSAPP}?text=${encodeURIComponent('Olá! Vim pelo atendimento da Sophia, no WhatsApp da Quick Gráfica.')}`
@@ -5673,33 +5712,7 @@ async function handleWizardTap(chatId: string, id: string, replyTo?: string, pus
     // one answer this button must never give. It says the request reached a
     // person, and flags the conversation so the team finds it in /dashboard.
     if (id === 'wiz|human') {
-      const quando = horarioDeAtendimento()
-        ? 'alguém te responde por aqui mesmo'
-        : `${emRecesso() ? 'estamos em férias coletivas, e' : 'agora estamos fora do horário, e'} eles te respondem por aqui ${proximaAbertura()}`
-      // 13/12: the button now opens the attendant's own WhatsApp. The team is
-      // still alerted, and the customer can keep writing here as well.
-      // 13/12 20h38: off hours it still sends the link, saying when he answers.
-      const foiPeloBotao = await enviarBotaoAtendente(
-        chatId,
-        horarioDeAtendimento()
-          ? 'Claro! Toque no botão abaixo pra falar direto com o nosso atendente no WhatsApp dele. 🙂'
-          : `Claro! Toque no botão abaixo pra falar com o nosso atendente no WhatsApp dele. ${emRecesso() ? 'Estamos em férias coletivas, e ele' : 'Agora estamos fora do horário, e ele'} responde ${proximaAbertura()}. 🙂`,
-        replyTo,
-      )
-      if (!foiPeloBotao) {
-        await sendText(
-          chatId,
-          `Claro! Já avisei a equipe e ${quando}. Se quiser adiantar, pode deixar sua dúvida escrita que eles já leem junto. 🙂`,
-          replyTo,
-        )
-      }
-      logMessage({
-        direction: 'in',
-        chatId,
-        text: '🙋 Cliente pediu para falar com a equipe',
-        timestamp: Date.now(),
-      })
-      await avisarEquipe(chatId, pushName)
+      await mandarParaAtendente(chatId, replyTo, pushName)
       return
     }
 
@@ -7913,6 +7926,11 @@ async function handleWithAI(chatId: string, wamid: string, userText: string, seq
       return
     }
   }
+  if (userText.length <= 80 && PEDIU_ATENDENTE.test(userText.trim())) {
+    console.log(`atendente: pedido por escrito — link direto sem chamar a IA (chatId=${chatId})`)
+    await mandarParaAtendente(chatId, wamid || undefined, pushName)
+    return
+  }
   ofertarAtendente.delete(chatId)
   await handleWithAIInterno(chatId, wamid, userText, seq, pushName)
   if (escolheuEntrega(userText) && (await talvezEnviarFicha(chatId, 'entrega'))) {
@@ -8302,18 +8320,23 @@ async function handleWithAIInterno(
     const t = normalize(userText)
     const abre = /bom dia/.test(t) ? 'Bom dia' : /boa tarde/.test(t) ? 'Boa tarde' : /boa noite/.test(t) ? 'Boa noite' : 'Olá'
     const texto = apresentar
-      ? `${abre}${nome ? `, ${nome}` : ''}, tudo bem? Eu sou a Sophia, assistente virtual da Quick Gráfica 🤖 Em que posso te ajudar hoje? Se em algum momento quiser falar com alguém da nossa equipe, é só pedir. 😊`
+      ? `${abre}${nome ? `, ${nome}` : ''}, tudo bem? Eu sou a Sophia, assistente virtual da Quick Gráfica 🤖 Em que posso te ajudar hoje? 😊`
       : `${abre}${nome ? `, ${nome}` : ''}, tudo bem? Em que posso te ajudar hoje? 😊`
     console.log(`ai: saudação de início de conversa respondida sem chamar a IA (chatId=${chatId})`)
-    // 13/12: the same greeting, with the three ways to go on as buttons.
+    // 13/12: the same greeting, with the ways to go on as buttons. 15/12:
+    // WhatsApp keeps a link button in a message of its own, so "Falar com
+    // atendente" comes right below and opens the attendant's WhatsApp in one tap.
     const comBotoes = await sendButtons(chatId, texto, [
       { id: 'wiz|montar', title: 'Montar pedido agora' },
-      { id: 'wiz|human', title: 'Falar com atendente' },
       { id: 'wiz|acompanhar', title: 'Acompanhar pedido' },
     ])
-    if (comBotoes.ok) return
-    const sent = await sendText(chatId, texto)
-    if (!sent.ok) console.error('ai: send failed:', sent.data)
+    if (!comBotoes.ok) {
+      const sent = await sendText(chatId, texto)
+      if (!sent.ok) console.error('ai: send failed:', sent.data)
+    }
+    if (!(await enviarBotaoAtendente(chatId, 'Se preferir falar com alguém da nossa equipe, é só tocar abaixo que você vai direto pro WhatsApp do atendente.'))) {
+      await sendText(chatId, 'Se preferir falar com alguém da nossa equipe, é só pedir. 😊')
+    }
     return
   }
   {
