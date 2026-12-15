@@ -3141,7 +3141,7 @@ const AI_TOOLS: Anthropic.Messages.Tool[] = [
   {
     name: 'chamar_equipe',
     description:
-      'Registra algo para a equipe. quando="no_pedido" (o normal): arte a criar, frete, prazo curto, boleto, parcelamento, 50% na entrega — vai junto no aviso único do pedido, e você segue até fechar. quando="agora": só se ele não consegue seguir sem a equipe (pediu pessoa ou setor, sem preço porque está acima da tabela ou o site não tem, dúvida técnica que a ficha não responde, reclamação). Uma vez por assunto; depois diga numa frase que a equipe confirma, com o valor da tabela se houver.',
+      'Registra algo para a equipe. quando="no_pedido" (o normal): dúvida que você não sabe responder, orçamento sem preço no site (quantidade acima da tabela, medida ou material que não tem), arte a criar, frete, prazo curto, boleto, parcelamento, 50% na entrega. Fica anotado e vai num relatório só pro atendente no fim (quando ele fecha o pedido ou toca em falar com o atendente); você diz que anotou pra equipe confirmar e segue com "Quer mais alguma coisa?". quando="agora": só quando o cliente pede pessoa ou atendente, reclama, cancela, quer saber de um pedido já feito, ou quando ele diz que é só isso e o que ficou anotado não tem preço pra fechar. Uma vez por assunto.',
     input_schema: {
       type: 'object',
       properties: {
@@ -3520,7 +3520,7 @@ const APRESENTAR_DE_NOVO_MS = 30 * 24 * 60 * 60 * 1000
 const apresentarSophia = new Set<string>()
 
 function fraseApresentacao(nome: string): string {
-  return `Oi${nome ? `, ${nome}` : ''}! Eu sou a Sophia, assistente virtual da Quick Gráfica 🤖 Se em algum momento quiser falar com alguém da nossa equipe, é só pedir.`
+  return `Oi${nome ? `, ${nome}` : ''}! Eu sou a Sophia, assistente virtual da Quick Gráfica. Se em algum momento quiser falar com alguém da nossa equipe, é só pedir.`
 }
 
 let clientes: Record<string, ClienteInfo> = {}
@@ -4526,8 +4526,10 @@ function linhaRecessoCliente(agora = new Date()): string | undefined {
   )
 }
 
-const PENDENCIA_PEDIDO = /\barte\b|cria[cç][aã]o|frete|correios|motoboy|uber|envio|entrega/i
-const AVISO_IMEDIATO = /urgente|hoje|amanh[aã]|pessoa|atendente|falar com|status|boleto|parcel|reclama/i
+// 15/12 (pedido do dono): dúvida, boleto, prazo, orçamento sem preço, tudo
+// fica anotado e vai num relatório só no fim. Na hora, só quem pediu pessoa,
+// reclamou, cancelou ou quer saber de um pedido já feito.
+const AVISO_IMEDIATO = /pessoa|atendente|falar com|status|reclama|cancel/i
 // O que fica pra equipe confirmar vai junto no aviso do pedido fechado. Se o
 // cliente some sem fechar, sai um aviso "orçamento em aberto" depois de
 // PENDENCIAS_ESPERA_MS sem ele escrever. Guardado em disco (14/12: um deploy
@@ -5417,6 +5419,12 @@ async function avisarEquipe(
   setor?: string,
   opcoes: { semLink?: boolean } = {},
 ): Promise<void> {
+  // 15/12: o que ficou anotado na conversa vai junto quando o cliente pede o
+  // atendente, num relatório só (o pedido fechado já junta por conta própria).
+  if (setor !== 'pendencias' && setor !== 'cadastro' && setor !== 'atualizacao' && setor !== 'pedido-fechado' && motivo !== 'Teste do aviso') {
+    const pend = tirarPendencias(chatId)
+    if (pend.length) motivo = `${motivo ?? 'Cliente pediu atendimento'} | pendente: ${pend.join('; ')}`
+  }
   const foi = await enviarAvisoEquipe(chatId, pushName, motivo, setor)
   if (!foi || opcoes.semLink || motivo === 'Teste do aviso') return
   // Orçamento em aberto: o cliente não fechou. Ficha sem pedido: a venda ainda
@@ -5618,10 +5626,10 @@ type TipoLink = 'pedido' | 'acompanhar' | 'atendimento'
 const respondendo = new Set<string>()
 const linkPendente = new Map<string, { tipo: TipoLink; pushName?: string }>()
 const linkAtendenteEm = new Map<string, number>()
-function mensagemProAtendente(tipo: TipoLink, pushName?: string): string {
-  const oque = tipo === 'pedido' ? 'meu pedido' : tipo === 'acompanhar' ? 'que quero saber do meu pedido' : 'o que eu preciso'
-  const nome = primeiroNome(pushName)
-  return `Olá! Vim pelo atendimento da Sophia, no WhatsApp da Quick Gráfica. Ela já passou ${oque} pra vocês.${nome ? ` Meu nome é ${nome}.` : ''}`
+// 15/12 (pedido do dono): a mesma frase em todo botão do atendente.
+const MENSAGEM_PRO_ATENDENTE = 'Oi! Vim pela Sophia, da Quick Gráfica, e estou precisando da sua ajuda.'
+function mensagemProAtendente(_tipo: TipoLink, _pushName?: string): string {
+  return MENSAGEM_PRO_ATENDENTE
 }
 async function enviarLinkAposAviso(chatId: string, tipo: TipoLink, pushName?: string, replyTo?: string): Promise<void> {
   if (respondendo.has(chatId)) {
@@ -5634,16 +5642,21 @@ async function enviarLinkAposAviso(chatId: string, tipo: TipoLink, pushName?: st
     console.log(`atendente: ${chatId} já recebeu o botão nesta conversa — não repeti`)
     return
   }
+  // 15/12: mais curta, em linhas separadas, e o obrigada só no fim.
+  const fora = horarioDeAtendimento() ? '' : ` ${emRecesso() ? 'Estamos em férias coletivas, e a equipe' : 'Agora estamos fora do horário, e a equipe'} responde ${proximaAbertura()}.`
   const abre =
     tipo === 'pedido'
-      ? 'Pronto! Seu pedido já foi encaminhado pro nosso atendente. Muito obrigada! Se quiser acompanhar o seu pedido com ele, é só tocar no botão abaixo.'
+      ? `Parabéns pelo pedido! 🎉\nJá encaminhei tudo pro nosso atendimento.${fora}`
       : tipo === 'acompanhar'
-        ? 'Pronto! Já encaminhei pro nosso atendente que você quer saber do seu pedido. Muito obrigada! Se quiser acompanhar com ele, é só tocar no botão abaixo.'
-        : 'Pronto! Já encaminhei tudo o que a gente conversou pro nosso atendente. Muito obrigada! Se quiser acompanhar com ele, é só tocar no botão abaixo.'
-  const fora = horarioDeAtendimento() ? '' : ` ${emRecesso() ? 'Estamos em férias coletivas, e ele' : 'Agora estamos fora do horário, e ele'} responde ${proximaAbertura()}.`
+        ? `Perfeito! Já avisei o nosso atendimento que você quer saber do seu pedido.${fora}`
+        : `Perfeito! Já encaminhei o que a gente conversou pro nosso atendimento.${fora}`
+  const acompanhar =
+    tipo === 'acompanhar'
+      ? 'Pra acompanhar com a nossa atendente, é só tocar no botão abaixo.'
+      : 'Se quiser acompanhar o seu pedido com a nossa atendente, é só tocar no botão abaixo.'
   const foi = await enviarBotaoAtendente(
     chatId,
-    `${abre}${fora} Se precisar de qualquer coisa, é só me chamar aqui. 😊`,
+    `${abre}\n\n${acompanhar} Se precisar de mais alguma coisa, estou à disposição.\n\nMuito obrigada! 😊`,
     replyTo,
     mensagemProAtendente(tipo, pushName),
   )
@@ -5661,7 +5674,7 @@ async function enviarLinkPendente(chatId: string): Promise<void> {
 
 async function enviarBotaoAtendente(chatId: string, texto: string, replyTo?: string, mensagem?: string): Promise<boolean> {
   if (!ATENDENTE_WHATSAPP) return false
-  const url = `https://wa.me/${ATENDENTE_WHATSAPP}?text=${encodeURIComponent(mensagem ?? 'Olá! Vim pelo atendimento da Sophia, no WhatsApp da Quick Gráfica.')}`
+  const url = `https://wa.me/${ATENDENTE_WHATSAPP}?text=${encodeURIComponent(mensagem ?? MENSAGEM_PRO_ATENDENTE)}`
   const body: Record<string, unknown> = {
     messaging_product: 'whatsapp',
     to: chatId,
@@ -7029,7 +7042,7 @@ function runAiTool(tu: Anthropic.Messages.ToolUseBlock, chatId: string, pushName
       // o cliente precisa da equipe pra seguir ("agora") ou se é algo que a
       // equipe confirma depois ("no_pedido"); sem isso, vale a regra antiga.
       const quando = input.quando === 'agora' || input.quando === 'no_pedido' ? input.quando : ''
-      const praDepois = quando ? quando === 'no_pedido' && !setor : !setor && PENDENCIA_PEDIDO.test(motivo) && !AVISO_IMEDIATO.test(motivo)
+      const praDepois = quando ? quando === 'no_pedido' && !setor : !setor && !AVISO_IMEDIATO.test(motivo)
       // Logo depois de fechar, o que a Sophia anota vai no aviso do pedido que
       // ainda espera a ficha — ou fica de fora, se o aviso já saiu completo.
       const fechouHa = Date.now() - (recentlyClosed.get(chatId) ?? 0)
@@ -8534,9 +8547,13 @@ async function handleWithAIInterno(
     const nome = nomeCliente
     const t = normalize(userText)
     const abre = /bom dia/.test(t) ? 'Bom dia' : /boa tarde/.test(t) ? 'Boa tarde' : /boa noite/.test(t) ? 'Boa noite' : 'Olá'
-    const texto = apresentar
-      ? `${abre}${nome ? `, ${nome}` : ''}, tudo bem? Eu sou a Sophia, assistente virtual da Quick Gráfica 🤖 Em que posso te ajudar hoje? 😊`
-      : `${abre}${nome ? `, ${nome}` : ''}, tudo bem? Em que posso te ajudar hoje? 😊`
+    // 15/12: sem o emoji de robô. Quem vem do anúncio (Google ou Meta) sem
+    // dizer o produto recebe uma pergunta própria: que bom que viu, qual produto.
+    const ola = `${abre}${nome ? `, ${nome}` : ''}, tudo bem?`
+    const souSophia = apresentar ? ' Eu sou a Sophia, assistente virtual da Quick Gráfica.' : ''
+    const texto = abreAnuncio
+      ? `${ola} Que bom que você viu o nosso anúncio! 😊${souSophia} Qual produto você está procurando? Assim eu já te ajudo com o orçamento.`
+      : `${ola}${souSophia} Em que posso te ajudar hoje? 😊`
     console.log(`ai: saudação de início de conversa respondida sem chamar a IA (chatId=${chatId})`)
     // 13/12: the same greeting, with the ways to go on as buttons. 15/12:
     // WhatsApp keeps a link button in a message of its own, so "Falar com
