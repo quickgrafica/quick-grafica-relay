@@ -5644,7 +5644,7 @@ async function verificarRetomadas(): Promise<void> {
   }
 }
 
-async function handleWizardTap(chatId: string, id: string, replyTo?: string, pushName?: string): Promise<void> {
+async function handleWizardTap(chatId: string, id: string, replyTo?: string, pushName?: string, titulo?: string): Promise<void> {
   try {
     if (id === 'wiz|outro') {
       await sendText(chatId, 'Claro! Me conta o que você precisa que eu já vejo pra você. 🙂', replyTo)
@@ -5807,7 +5807,13 @@ async function handleWizardTap(chatId: string, id: string, replyTo?: string, pus
       // question silently picked whatever now sits at that index.
       const stale = setId === '' || currentSet === '' || setId !== currentSet
       const value = stale || i < 0 ? undefined : stored?.[i]
-      const anterior = stale && i >= 0 && setId ? historicoOpcoes.get(chatId)?.get(setId)?.[i] : undefined
+      // 15/12: the option history lives in memory, so a tap on a button sent
+      // before a restart came back as "Essa era a resposta de uma pergunta
+      // anterior" (a customer's "Motoboy/Uber" was lost that way). The button's
+      // own title still says what they chose, so it stands in for the history.
+      const anterior =
+        (stale && i >= 0 && setId ? historicoOpcoes.get(chatId)?.get(setId)?.[i] : undefined) ??
+        (stale && titulo?.trim() ? titulo.trim() : undefined)
       if (!value && anterior) {
         const seqAnt = logMessage({ direction: 'in', chatId, text: anterior, timestamp: Date.now() })
         await handleWithAI(chatId, replyTo ?? '', `[o cliente tocou numa opção de uma pergunta anterior — trate como mudança de escolha] ${anterior}`, seqAnt, pushName)
@@ -7887,6 +7893,8 @@ async function negociarPix(chatId: string, userText: string, seq: number, replyT
 
 // Motoboy/Uber or Correios chosen (button or a short typed answer).
 function escolheuEntrega(texto: string): boolean {
+  // A tap on an older question arrives with a bracketed note in front.
+  texto = texto.replace(/^\[o cliente tocou[^\]]*\]\s*/i, '')
   if (texto.length > 80) return false
   return texto.split('\n').some((l) => {
     const t = l.replace(/^\[menu\]\s*/i, '').trim()
@@ -9171,7 +9179,8 @@ function parseMessages(payload: WaWebhookPayload): Promise<void>[] {
             // that plain text goes through below.
             const wizId = msg.interactive?.button_reply?.id ?? msg.interactive?.list_reply?.id
             if (wizId?.startsWith('wiz|')) {
-              pending.push(enqueueForChat(chatId, () => handleWizardTap(chatId, wizId, msg.id, pushName)))
+              const tituloToque = msg.interactive?.button_reply?.title ?? msg.interactive?.list_reply?.title
+              pending.push(enqueueForChat(chatId, () => handleWizardTap(chatId, wizId, msg.id, pushName, tituloToque)))
             } else if (msg.interactive?.type === 'nfm_reply' && /"flow_token"\s*:\s*"arte\|/.test(msg.interactive.nfm_reply?.response_json ?? '')) {
               const resposta = msg.interactive.nfm_reply?.response_json
               pending.push(enqueueForChat(chatId, () => receberFichaArte(chatId, resposta, msg.id, pushName)))
