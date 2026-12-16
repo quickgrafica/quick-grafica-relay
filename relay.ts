@@ -4592,6 +4592,27 @@ function linhaRecessoCliente(agora = new Date()): string | undefined {
   )
 }
 
+// 16/12 12h29: a dois dias das férias, o resumo saiu com "3 a 5 dias úteis" e
+// nada mais; o aviso só apareceu 15 minutos depois, no lembrete. No resumo com
+// total, a linha do prazo em dias úteis já leva a data de volta.
+function prazoComRecesso(texto: string, agora = new Date()): string {
+  if (!/total:?\s*\*?\s*R\$/i.test(texto) || /f[ée]rias|recesso/i.test(texto)) return texto
+  const r = datasRecesso(21, agora)
+  if (!r) return texto
+  const aviso = r.emCurso
+    ? `estamos em férias, a produção volta em ${r.volta} e o prazo conta a partir daí`
+    : `férias de ${r.inicio} a ${r.fim}: o que não ficar pronto até ${r.ultimoDiaUtil} sai a partir de ${r.volta}`
+  let posto = false
+  return texto
+    .split('\n')
+    .map((l) => {
+      if (posto || !/prazo|pronto em|📅/i.test(l) || !/dias?\s+[úu]teis/i.test(l)) return l
+      posto = true
+      return `${l.trimEnd().replace(/\.$/, '')} (${aviso})`
+    })
+    .join('\n')
+}
+
 // 15/12 (pedido do dono): dúvida, boleto, prazo, orçamento sem preço, tudo
 // fica anotado e vai num relatório só no fim. Na hora, só quem pediu pessoa,
 // reclamou, cancelou ou quer saber de um pedido já feito.
@@ -9024,6 +9045,7 @@ async function handleWithAIInterno(
         // a lista de itens guardados) e o pedido fechou só com o cartão. O
         // resumo que deixa de fora um item guardado volta pra ser refeito,
         // uma vez por mensagem.
+        replyText = prazoComRecesso(replyText)
         const faltando = !ultima && !refezResumo ? itensForaDoResumo(chatId, replyText) : []
         if (faltando.length) {
           refezResumo = true
