@@ -1139,6 +1139,35 @@ function m2Products(): Array<{ e: CatalogEntry; p: ApiProduct; cfg: M2Config }> 
   return out
 }
 
+// 16/12 12h29: "Adesivo Vinil Metro Quadrado" são 11 fichas com o MESMO título,
+// que só mudam no material e no acabamento. A calculadora devolvia a lista com o
+// nome igual 11 vezes e pedia "o nome exato", que não existe: 5 rodadas de IA e
+// um "a equipe confirma" pra um preço que está no site. O desempate usa o
+// material e o acabamento pedidos (no nome ou em `opcoes`).
+const PALAVRAS_NEUTRAS_M2 = new Set(['sem', 'acabamento', 'personalizado', 'personalizada', 'com', 'de', 'em', 'no', 'na', 'papel', 'material'])
+function palavrasM2(s: string): string[] {
+  return normalize(s)
+    .replace(/(semi|meio)\s*corte/g, 'semicorte')
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length > 1 && !PALAVRAS_NEUTRAS_M2.has(w))
+}
+function fichaM2(p: ApiProduct): string {
+  return [p.formato, p.material, p.revestimento, p.acabamento, p.extras].map((v) => String(v ?? '').trim()).filter(Boolean).join(', ')
+}
+function desempatarM2<T extends { p: ApiProduct }>(empatados: T[], pedido: string[]): T[] {
+  const titulo = new Set(palavrasM2(empatados[0].p.titulo))
+  const quer = new Set(pedido.flatMap(palavrasM2).filter((w) => !titulo.has(w)))
+  if (!quer.size) return empatados
+  const notas = empatados.map((x) => {
+    const tem = new Set(palavrasM2(fichaM2(x.p)).filter((w) => !titulo.has(w)))
+    const achou = [...quer].filter((w) => tem.has(w)).length
+    return { x, achou, nota: achou * 2 - [...tem].filter((w) => !quer.has(w)).length }
+  })
+  const melhor = Math.max(...notas.map((n) => n.nota))
+  const topo = notas.filter((n) => n.nota === melhor && n.achou > 0)
+  return topo.length ? topo.map((n) => n.x) : empatados
+}
+
 // Picks the m² product the model named. Tolerant of wording ("banner
 // personalizado", "lona backdrop"), but never guesses between two equally
 // good matches — it lists them instead.
@@ -1238,11 +1267,14 @@ function calcularMetroQuadrado(produto: string, larguraCm: number, alturaCm: num
   // a Backlight quote, called again with the same name, and the customer got
   // "a equipe confirma" for a product with a price. Now a title word the
   // customer did not say ("backlight", "perfurada") counts against.
-  const words = normalize(produto).split(/[^a-z0-9]+/).filter((w) => w.length > 1)
+  // "vinil por m²" é o mesmo que "Vinil Metro Quadrado" — sem isso a ficha de
+  // revenda ("… Vinil M2") empatava com a de venda.
+  const porExtenso = (t: string) => normalize(t).replace(/\bm(²|2)(?![a-z0-9])/g, 'metro quadrado')
+  const words = porExtenso(produto).split(/[^a-z0-9]+/).filter((w) => w.length > 1)
   const pedido = new Set(words)
   const scored = lista
     .map((x) => {
-      const tituloWords = normalize(x.p.titulo).split(/[^a-z0-9]+/).filter((w) => w.length > 1)
+      const tituloWords = porExtenso(x.p.titulo).split(/[^a-z0-9]+/).filter((w) => w.length > 1)
       const resto = normalize(`${x.p.formato ?? ''} ${x.p.material ?? ''}`)
       const noTitulo = words.filter((w) => tituloWords.includes(w)).length
       const noResto = words.filter((w) => !tituloWords.includes(w) && resto.includes(w)).length
@@ -1255,7 +1287,27 @@ function calcularMetroQuadrado(produto: string, larguraCm: number, alturaCm: num
     .sort((a, b) => b.score - a.score || b.noTitulo - a.noTitulo)
   const nomes = lista.map((x) => `"${x.p.titulo}${x.p.formato ? ` ${x.p.formato}` : ''}"`).join(', ')
   if (!scored.length) return `Não achei "${produto}" entre os produtos por m². Os disponíveis são: ${nomes}. Chame de novo com um desses nomes.`
-  const top = scored.filter((x) => x.score === scored[0].score && x.noTitulo === scored[0].noTitulo)
+  // Fichas com o mesmo título da melhor entram todas no desempate: a pontuação
+  // acima não olha o acabamento nem as `opcoes`.
+  const primeiro = scored[0]
+  const mesmoTitulo = scored.filter((x) => normalize(x.p.titulo) === normalize(primeiro.p.titulo))
+  const empatados = scored.filter((x) => x.score === primeiro.score && x.noTitulo === primeiro.noTitulo)
+  const soUmTitulo = empatados.every((x) => normalize(x.p.titulo) === normalize(primeiro.p.titulo))
+  let top = empatados
+  if (soUmTitulo && mesmoTitulo.length > 1) {
+    const desempate = desempatarM2(mesmoTitulo, [produto, ...opcoes])
+    if (desempate.length === 1 || empatados.length > 1) top = desempate
+  }
+  const descreve = (x: (typeof lista)[number]) => [fichaM2(x.p), x.p.cores].filter(Boolean).join(', ') || 'padrão'
+  // Cadastro duplicado (ficha idêntica): segue com uma, e o aviso de conflito
+  // de preço logo abaixo decide se dá pra cotar.
+  if (new Set(top.map(descreve)).size === 1) top = top.slice(0, 1)
+  if (top.length > 1 && soUmTitulo) {
+    // As cores só entram quando é nelas que as fichas mudam.
+    const repetida = new Set(top.map((x) => fichaM2(x.p))).size < top.length
+    const fichas = top.map((x) => `${repetida ? descreve(x) : fichaM2(x.p) || 'padrão'} (${brl(x.cfg.precoMetro)}/m²)`).join('; ')
+    return `"${primeiro.p.titulo}" tem ${top.length} versões: ${fichas}. Se o cliente já escolheu, chame de novo com o mesmo \`produto\` e o material e o acabamento dele em \`opcoes\`; se não, pergunte a ele (um por vez).`
+  }
   if (top.length > 1) {
     const opts = top.map((x) => `"${x.p.titulo}${x.p.formato ? ` ${x.p.formato}` : ''}" (${brl(x.cfg.precoMetro)}/m²)`).join(', ')
     return `"${produto}" bate com mais de um produto: ${opts}. Chame de novo com o nome exato do que o cliente quer (se não souber qual, pergunte a ele).`
@@ -1264,6 +1316,9 @@ function calcularMetroQuadrado(produto: string, larguraCm: number, alturaCm: num
   const conflito = apiConflictWarning(alvo.p)
   if (conflito) return `Produto: ${alvo.p.titulo}${alvo.p.formato ? ` (${alvo.p.formato})` : ''}\n${conflito}`
   const extras = m2Opcoes(alvo.p, opcoes)
+  // Material e acabamento que já são da própria ficha não são opção faltando.
+  const daFicha = new Set(palavrasM2(`${alvo.p.titulo} ${fichaM2(alvo.p)}`))
+  extras.naoAchei = extras.naoAchei.filter((o) => !palavrasM2(o).every((w) => daFicha.has(w)))
   const q = quoteM2(alvo.cfg, larguraCm, alturaCm, quantidade, extras)
   const opcoesFicha = asArray<ApiVariation>(alvo.p.variacoes).filter((v) => v?.nome).map((v) => v.nome)
   const aviso = extras.naoAchei.length
@@ -1273,7 +1328,15 @@ function calcularMetroQuadrado(produto: string, larguraCm: number, alturaCm: num
     !opcoes.length && opcoesFicha.length
       ? `\nEsta ficha tem opções (${opcoesFicha.join('; ')}): se o cliente ainda não escolheu, pergunte antes de dar o valor final e chame de novo com \`opcoes\`.`
       : ''
-  return `Produto: ${alvo.p.titulo}${alvo.p.formato ? ` (${alvo.p.formato})` : ''}\n${q.texto}${aviso}${semOpcao}`
+  // Mesmo material com outro acabamento e outro preço: opção que muda o preço se
+  // pergunta, então a Sophia precisa saber que ela existe.
+  const outras = /acabamento|corte/.test(normalize([produto, ...opcoes].join(' ')))
+    ? []
+    : mesmoTitulo.filter((x) => x.p !== alvo.p && normalize(String(x.p.material ?? '')) === normalize(String(alvo.p.material ?? '')) && x.cfg.precoMetro !== alvo.cfg.precoMetro)
+  const outroAcabamento = outras.length
+    ? `\nEste valor é da versão "${alvo.p.acabamento || 'Sem acabamento'}". O mesmo material também tem: ${outras.map((x) => `${x.p.acabamento || 'sem acabamento'} (${brl(x.cfg.precoMetro)}/m²)`).join('; ')}. Se o cliente ainda não escolheu o acabamento, pergunte.`
+    : ''
+  return `Produto: ${alvo.p.titulo}${fichaM2(alvo.p) ? ` (${fichaM2(alvo.p)})` : ''}\n${q.texto}${outroAcabamento}${aviso}${semOpcao}`
 }
 
 // Quantity discounts of a per-unit product (Apostila, Etiqueta Escolar) sit in
@@ -4529,6 +4592,27 @@ function linhaRecessoCliente(agora = new Date()): string | undefined {
   )
 }
 
+// 16/12 12h29: a dois dias das férias, o resumo saiu com "3 a 5 dias úteis" e
+// nada mais; o aviso só apareceu 15 minutos depois, no lembrete. No resumo com
+// total, a linha do prazo em dias úteis já leva a data de volta.
+function prazoComRecesso(texto: string, agora = new Date()): string {
+  if (!/total:?\s*\*?\s*R\$/i.test(texto) || /f[ée]rias|recesso/i.test(texto)) return texto
+  const r = datasRecesso(21, agora)
+  if (!r) return texto
+  const aviso = r.emCurso
+    ? `estamos em férias, a produção volta em ${r.volta} e o prazo conta a partir daí`
+    : `férias de ${r.inicio} a ${r.fim}: o que não ficar pronto até ${r.ultimoDiaUtil} sai a partir de ${r.volta}`
+  let posto = false
+  return texto
+    .split('\n')
+    .map((l) => {
+      if (posto || !/prazo|pronto em|📅/i.test(l) || !/dias?\s+[úu]teis/i.test(l)) return l
+      posto = true
+      return `${l.trimEnd().replace(/\.$/, '')} (${aviso})`
+    })
+    .join('\n')
+}
+
 // 15/12 (pedido do dono): dúvida, boleto, prazo, orçamento sem preço, tudo
 // fica anotado e vai num relatório só no fim. Na hora, só quem pediu pessoa,
 // reclamou, cancelou ou quer saber de um pedido já feito.
@@ -4855,7 +4939,10 @@ const PRAZO_SUPER_URGENTE =
 function temperaturaDoCliente(chatId: string): string {
   const desde = Date.now() - NOVA_CONVERSA_GAP_MS
   const fechou = (recentlyClosed.get(chatId) ?? 0) >= desde
-  const orcou = pendingOrder.has(chatId)
+  // 16/12: pendingOrder só existe depois dos botões de fechar. Com a ficha
+  // voltando antes, dois clientes com resumo e prazo urgente foram pra equipe
+  // como "❄️ Frio … sem orçamento na conversa".
+  const orcou = pendingOrder.has(chatId) || !!resumoDaConversa(chatId, logSeq + 1)
   const urgente = log.some(
     (e) =>
       e.chatId === chatId &&
@@ -5133,6 +5220,31 @@ async function talvezEnviarFicha(chatId: string, modoOuPedido: ModoFicha | boole
   return false
 }
 
+// 15/12 14h39 e 16/12 13h47: a ficha volta no meio do fechamento, e o "Recebi
+// sua ficha" encerrava a conversa — a pergunta do pagamento ficava pra trás e o
+// pedido parava ali. Com um resumo em aberto, a mesma mensagem já traz o passo
+// que falta: o pagamento, ou os botões de fechar se ele já escolheu. Sem IA.
+const FICHA_RECEBIDA = 'Recebi sua ficha, obrigada! 🙂 Seu cadastro já está com a nossa equipe.'
+async function retomarPedidoDepoisDaFicha(chatId: string, replyTo?: string): Promise<boolean> {
+  if (pedidoEsperandoFicha.has(chatId) || negociacaoPix.has(chatId) || fechouAgora(chatId)) return false
+  const resumo = resumoDaConversa(chatId, logSeq + 1)
+  if (!resumo) return false
+  const depois = log.filter((e) => e.chatId === chatId && e.timestamp >= resumo.at)
+  if (!depois.some((e) => e.direction === 'out' && /prefere pagar|pagar\?|formas? de pagamento/i.test(e.text))) return false
+  const pagou = depois.some((e) => e.direction === 'in' && ESCOLHA_PAGAMENTO.test(e.text.replace(/^\[menu\]\s*/i, '').trim()))
+  console.log(`ficha: pedido em aberto — segue pro ${pagou ? 'fechamento' : 'pagamento'} sem chamar a IA (chatId=${chatId})`)
+  if (pagou) return (await offersOrderButtons(chatId, 'Recebi sua ficha, obrigada! 🙂 Posso fechar o pedido?')).ok
+  await sendAiOptions(
+    chatId,
+    {
+      pergunta: 'Recebi sua ficha, obrigada! 🙂\n\nComo você prefere pagar?',
+      opcoes: [{ titulo: 'Pix', valor: 'Pix' }, { titulo: 'Cartão (link)', valor: 'Cartão, pelo link de pagamento' }, { titulo: 'Pelo site', valor: 'Pelo site' }],
+    },
+    replyTo,
+  )
+  return true
+}
+
 async function receberFicha(chatId: string, responseJson: string | undefined, replyTo?: string, pushName?: string): Promise<void> {
   let dados: Record<string, unknown> = {}
   try {
@@ -5150,7 +5262,7 @@ async function receberFicha(chatId: string, responseJson: string | undefined, re
   if (ficha.nome) cliente.nome = ficha.nome
   saveClientes()
   console.log(`ficha: recebida — ${fichaCompleta(ficha) ? 'completa' : 'incompleta'} (chatId=${chatId})`)
-  await sendText(chatId, 'Recebi sua ficha, obrigada! 🙂 Seu cadastro já está com a nossa equipe.', replyTo)
+  if (!(await retomarPedidoDepoisDaFicha(chatId, replyTo))) await sendText(chatId, FICHA_RECEBIDA, replyTo)
   const temperatura = temperaturaDoCliente(chatId)
   console.log(`ficha: temperatura — ${temperatura.split(':')[0]} (chatId=${chatId})`)
   const esperando = pedidoEsperandoFicha.get(chatId)
@@ -5196,7 +5308,8 @@ async function avisarCadastro(chatId: string, ficha: NonNullable<ReturnType<type
     return false
   }
   const fechado = ultimoPedidoFechado.get(chatId)
-  const aberto = pendingOrder.get(chatId)
+  const resumoAberto = resumoDaConversa(chatId, logSeq + 1)
+  const aberto = pendingOrder.get(chatId) ?? (resumoAberto && { valor: resumoAberto.total, produto: undefined })
   const quer = pedidoFechado
     ? pedidoFechado
     : fechado && Date.now() - fechado.at < NOVA_CONVERSA_GAP_MS
@@ -7833,8 +7946,11 @@ function conversaParada(chatId: string, seq: number): boolean {
   return fechou !== undefined && fechou >= ultima.timestamp - 5 * 60 * 1000
 }
 
-function ultimaSaidaAntes(chatId: string, seq: number): LogEntry | undefined {
-  return log.filter((e) => e.chatId === chatId && e.direction === 'out' && (e.seq ?? 0) < seq).pop()
+const MENSAGEM_DA_FICHA = /\[Preencher ficha\]\s*$|^Recebi sua ficha, obrigada! 🙂 Seu cadastro/
+function ultimaSaidaAntes(chatId: string, seq: number, pularFicha = false): LogEntry | undefined {
+  return log
+    .filter((e) => e.chatId === chatId && e.direction === 'out' && (e.seq ?? 0) < seq && !(pularFicha && MENSAGEM_DA_FICHA.test(e.text)))
+    .pop()
 }
 function comecaItemNovo(chatId: string, userText: string, seq: number): boolean {
   if (NOVO_ITEM.test(userText)) return true
@@ -8111,7 +8227,10 @@ function resumoDaConversa(chatId: string, seq: number): { total: number; at: num
   const ini = inicioDaConversa(chatId, seq)
   for (let i = log.length - 1; i >= 0; i--) {
     const e = log[i]
-    if (e.chatId !== chatId || e.direction !== 'out' || (e.seq ?? 0) >= seq || e.timestamp < ini) continue
+    if (e.chatId !== chatId || (e.seq ?? 0) >= seq || e.timestamp < ini) continue
+    // recentlyClosed só dura 10 minutos (e some no deploy); o toque fica no log.
+    if (e.direction === 'in' && e.text.startsWith('⭐ Cliente tocou em "Fechar pedido"')) return undefined
+    if (e.direction !== 'out') continue
     const m = e.text.match(/total:?\s*\*?\s*R\$\s*([\d.]+,\d{2})/i)
     if (!m) continue
     if ((recentlyClosed.get(chatId) ?? 0) > e.timestamp) return undefined
@@ -8464,7 +8583,9 @@ async function handleWithAIInterno(
     // buttons come next, with no model call and no summary sent again (22h07:
     // the repeated summary came out R$ 10,00 off).
     const resumo = m ? resumoDaConversa(chatId, seq) : undefined
-    const ultima = ultimaSaidaAntes(chatId, seq)
+    // 16/12 13h49: entre a pergunta do pagamento e o "Pix" entraram as mensagens
+    // da ficha; o toque foi pra IA, que prometeu os botões e não mandou.
+    const ultima = ultimaSaidaAntes(chatId, seq, true)
     if (resumo && ultima && /pagar|pagamento/i.test(ultima.text) && !fechouAgora(chatId)) {
       pendingOrder.set(chatId, { valor: resumo.total, at: Date.now() })
       console.log(`ai: pagamento "${m![3]}" escolhido depois do resumo — botões de fechamento sem chamar a IA (chatId=${chatId})`)
@@ -8924,6 +9045,7 @@ async function handleWithAIInterno(
         // a lista de itens guardados) e o pedido fechou só com o cartão. O
         // resumo que deixa de fora um item guardado volta pra ser refeito,
         // uma vez por mensagem.
+        replyText = prazoComRecesso(replyText)
         const faltando = !ultima && !refezResumo ? itensForaDoResumo(chatId, replyText) : []
         if (faltando.length) {
           refezResumo = true
@@ -9146,10 +9268,17 @@ async function handleWithAIInterno(
             }
           }
           jaConsultou.add(chave)
+          const resultado = runAiTool(tu, chatId, pushName)
+          // Sem isto, uma resposta que gasta 5 rodadas não mostra nos logs o que
+          // foi consultado nem por que não serviu.
+          console.log(
+            `ferramenta: ${tu.name} ${mascararDados(JSON.stringify(tu.input ?? {})).slice(0, 200)} → ${mascararDados(resultado).replace(/\s*\n\s*/g, ' ⏎ ').slice(0, 160)} ` +
+              `(chatId=${chatId}, rodada=${round + 1})`,
+          )
           return {
             type: 'tool_result' as const,
             tool_use_id: tu.id,
-            content: runAiTool(tu, chatId, pushName),
+            content: resultado,
           }
         }),
       })
