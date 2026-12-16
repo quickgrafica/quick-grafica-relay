@@ -4503,7 +4503,34 @@ function datasRecesso(
   return { inicio: ddmm(inicio), fim: ddmm(fim), ultimoDiaUtil: ddmm(ultimoDiaUtil), volta: ddmm(volta), emCurso: emRecesso(dia) }
 }
 
+// 16/12 (pedido do dono): a partir de 16/12 a Quick não pega pedido novo;
+// quinta e sexta são só pra fechar os que já entraram. A Sophia passa valores,
+// quantidades e o link do site, e não fecha pedido até a volta.
+const SEM_PEDIDOS_DESDE = env('SEM_PEDIDOS_DESDE') || '2026-12-16'
+function semPedidos(agora = new Date()): boolean {
+  const { dia } = partesBrasilia(agora)
+  return !!SEM_PEDIDOS_DESDE && !!RECESSO_FIM && dia >= SEM_PEDIDOS_DESDE && dia <= RECESSO_FIM
+}
+function voltaDosPedidos(agora = new Date()): string {
+  return datasRecesso(60, agora)?.volta ?? '04/01'
+}
+function avisoSemPedidos(agora = new Date()): string {
+  return (
+    `Estamos em férias coletivas e não estamos pegando pedidos novos agora. A produção volta no dia ${voltaDosPedidos(agora)}. ` +
+    'Se quiser, te passo aqui os valores e as quantidades que temos, ou o link do site pra você olhar por lá. 😊'
+  )
+}
+
 function avisoRecesso(agora = new Date()): string | undefined {
+  if (semPedidos(agora)) {
+    return (
+      `A Quick NÃO está pegando pedidos novos: férias coletivas, a produção volta em ${voltaDosPedidos(agora)}. ` +
+      'Você continua tirando dúvidas e passando valores e quantidades (busque no catálogo como sempre) e, se o cliente quiser, o link do produto no site. ' +
+      'Não feche pedido: não pergunte prazo, arte, entrega nem pagamento, não peça ficha e não chame `oferecer_fechamento`. ' +
+      `Se ele quiser fazer o pedido, diga com gentileza que os pedidos voltam a partir de ${voltaDosPedidos(agora)} e que é só chamar a partir desse dia. ` +
+      'Pedido que já foi feito (status, retirada, pagamento): chame a equipe como sempre.'
+    )
+  }
   const r = datasRecesso(45, agora)
   if (!r) return undefined
   return (
@@ -5858,7 +5885,7 @@ async function handleWizardTap(chatId: string, id: string, replyTo?: string, pus
     if (id === 'wiz|montar') {
       logMessage({ direction: 'in', chatId, text: '🛒 Cliente tocou em "Montar pedido agora"', timestamp: Date.now() })
       novoItemEm.set(chatId, Date.now())
-      await perguntarProduto(chatId, 'Ótimo! O que você quer fazer?', replyTo)
+      await perguntarProduto(chatId, semPedidos() ? 'Claro! De qual produto você quer ver os valores?' : 'Ótimo! O que você quer fazer?', replyTo)
       return
     }
     if (id === 'wiz|acompanhar') {
@@ -5885,6 +5912,11 @@ async function handleWizardTap(chatId: string, id: string, replyTo?: string, pus
     if (id === 'wiz|ajustar') {
       const seq = logMessage({ direction: 'in', chatId, text: '✏️ Cliente tocou em "Ajustar pedido"', timestamp: Date.now() })
       await handleWithAI(chatId, replyTo ?? '', '[o cliente tocou no botão "✏️ Ajustar pedido"] Quero ajustar o pedido.', seq, pushName)
+      return
+    }
+    if (id === 'wiz|close' && semPedidos() && !fechouAgora(chatId)) {
+      logMessage({ direction: 'in', chatId, text: '✅ Cliente tocou em "Fechar pedido" (sem pedidos: férias)', timestamp: Date.now() })
+      await sendText(chatId, textoSemFechar(), replyTo)
       return
     }
     if (id === 'wiz|close') {
@@ -6047,7 +6079,17 @@ let closePromptIdx = 0
 // which read as pushing the customer to close before they had said they were
 // done. Since that question already covers "another product", the buttons are
 // just close or talk to the team.
+function textoSemFechar(): string {
+  return (
+    `Como estamos em férias coletivas, não estamos pegando pedidos novos agora. A produção volta no dia ${voltaDosPedidos()}, ` +
+    'e aí é só me chamar que a gente fecha. Quer ver o valor de mais algum produto?'
+  )
+}
 function offersOrderButtons(chatId: string, pergunta?: string): Promise<{ ok: boolean; status: number; data: unknown }> {
+  if (semPedidos()) {
+    console.log(`fechamento: sem pedidos (férias) — no lugar dos botões, o aviso (chatId=${chatId})`)
+    return sendText(chatId, textoSemFechar())
+  }
   const pergFinal = pergunta?.trim() || CLOSE_PROMPTS[closePromptIdx++ % CLOSE_PROMPTS.length]
   const avisos = avisosAntesDeFechar(chatId)
   const body = avisos.length ? `${avisos.join('\n')}\n\n${pergFinal}` : pergFinal
@@ -8617,7 +8659,7 @@ async function handleWithAIInterno(
   // has one.
   if (
     (CARROSSEL_ABERTURA.some((f) => f.opcoes.some((o) => o.produto === userText.trim())) || PANFLETO_FOLHAS.has(userText.trim()) || !!grupoUnico) &&
-    !itensDoPedidoContext(chatId) &&
+    !itensDoPedidoContext(chatId) && !semPedidos() &&
     !log.some((e) => e.chatId === chatId && e.direction === 'in' && (e.seq ?? 0) < seq && e.timestamp >= inicioDaConversa(chatId, seq) && PRAZO_NA_CONVERSA.test(e.text))
   ) {
     console.log(`ai: modelo escolhido no carrossel — pergunta de prazo sem chamar a IA (chatId=${chatId})`)
@@ -8644,15 +8686,18 @@ async function handleWithAIInterno(
     // 15/12: perfil sem nome de pessoa (empresa, profissão, abreviação):
     // a Sophia pergunta com quem fala, pra chamar pelo nome dali em diante.
     const comQuem = nome ? '' : ' Com quem eu falo?'
-    const texto = abreAnuncio
-      ? `${ola} Que bom que você viu o nosso anúncio! 😊${souSophia}${comQuem} ${comQuem ? 'E qual' : 'Qual'} produto você está procurando? Assim eu já te ajudo com o orçamento.`
-      : `${ola}${souSophia}${comQuem} ${comQuem ? 'E em' : 'Em'} que posso te ajudar hoje? 😊`
+    const parado = semPedidos()
+    const texto = parado
+      ? `${ola}${abreAnuncio ? ' Que bom que você viu o nosso anúncio!' : ''}${souSophia}${comQuem}\n\n${avisoSemPedidos()}`
+      : abreAnuncio
+        ? `${ola} Que bom que você viu o nosso anúncio! 😊${souSophia}${comQuem} ${comQuem ? 'E qual' : 'Qual'} produto você está procurando? Assim eu já te ajudo com o orçamento.`
+        : `${ola}${souSophia}${comQuem} ${comQuem ? 'E em' : 'Em'} que posso te ajudar hoje? 😊`
     console.log(`ai: saudação de início de conversa respondida sem chamar a IA (chatId=${chatId})`)
     // 13/12: the same greeting, with the ways to go on as buttons. 15/12:
     // WhatsApp keeps a link button in a message of its own, so "Falar com
     // atendente" comes right below and opens the attendant's WhatsApp in one tap.
     const comBotoes = await sendButtons(chatId, texto, [
-      { id: 'wiz|montar', title: 'Montar pedido agora' },
+      { id: 'wiz|montar', title: parado ? 'Ver valores' : 'Montar pedido agora' },
       { id: 'wiz|acompanhar', title: 'Acompanhar pedido' },
     ])
     if (!comBotoes.ok) {
