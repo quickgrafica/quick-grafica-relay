@@ -1811,7 +1811,15 @@ function describeApiEntry(e: CatalogEntry, p: ApiProduct): string {
 
 // Renders one product the way the assistant should reason about it.
 function describeEntry(e: CatalogEntry): string {
-  if (e.api) return describeApiEntry(e, e.api)
+  if (e.api) {
+    // 17/12: a cliente pediu o link do calendário e recebeu a página inicial,
+    // porque a ficha não trazia o endereço do produto. Agora traz.
+    const bloco = describeApiEntry(e, e.api)
+    const url = urlDoProduto(e.api)
+    if (!url) return bloco
+    const fim = bloco.match(/\s*$/)?.[0] ?? ''
+    return `${bloco.trimEnd()}\nLINK DO PRODUTO NO SITE: ${url}${fim || '\n'}`
+  }
   const f = FACTS.get(e) ?? parseFacts(e)
   const variations = realVariations(e)
   const varyingKeys = new Set(variations.map((v) => v.key))
@@ -4326,7 +4334,7 @@ async function sendList(
   const result = await waApi('/messages', msgBody)
   if (result.ok) {
     const wamid = (result.data as { messages?: Array<{ id: string }> }).messages?.[0]?.id
-    const summary = `${opts.body}\n${opts.sections.flatMap((s) => s.rows.map((r) => `• ${r.title}`)).join('\n')}`
+    const summary = `${opts.body}\n${opts.sections.flatMap((s) => s.rows.map((r) => `• ${r.title}${r.description ? ` — ${r.description}` : ''}`)).join('\n')}`
     logMessage({ direction: 'out', chatId: to, text: summary, timestamp: Date.now(), wamid })
   }
   return result
@@ -4526,6 +4534,8 @@ function avisoRecesso(agora = new Date()): string | undefined {
     return (
       `A Quick NÃO está pegando pedidos novos: férias coletivas, a produção volta em ${voltaDosPedidos(agora)}. ` +
       'Você continua tirando dúvidas e passando valores e quantidades (busque no catálogo como sempre) e, se o cliente quiser, o link do produto no site. ' +
+        'A lista de quantidade usa as quantidades da busca, cada uma com o total na descrição; quando ele escolher uma quantidade, responda com o valor dela (ex.: "50 un saem por R$ 150,00") antes de falar das férias. ' +
+        'O link é sempre o da linha LINK DO PRODUTO NO SITE da busca; se a busca não trouxer link, diga o nome do produto pra ele procurar no site, nunca mande a página inicial como se fosse o link do produto. ' +
       'Não feche pedido: não pergunte prazo, arte, entrega nem pagamento, não peça ficha e não chame `oferecer_fechamento`. ' +
       `Se ele quiser fazer o pedido, diga com gentileza que os pedidos voltam a partir de ${voltaDosPedidos(agora)} e que é só chamar a partir desse dia. ` +
       'Pedido que já foi feito (status, retirada, pagamento): chame a equipe como sempre.'
@@ -8704,9 +8714,9 @@ async function handleWithAIInterno(
       const sent = await sendText(chatId, texto)
       if (!sent.ok) console.error('ai: send failed:', sent.data)
     }
-    if (!(await enviarBotaoAtendente(chatId, 'Prefere falar com alguém da nossa equipe?'))) {
-      await sendText(chatId, 'Se preferir falar com alguém da nossa equipe, é só pedir. 😊')
-    }
+    // 17/12: o botão de atendente logo na saudação aparecia antes de o
+    // cliente perguntar algo. Agora ele só vem quando o cliente pede ou a
+    // Sophia chama a equipe.
     return
   }
   {
