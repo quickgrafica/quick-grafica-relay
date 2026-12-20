@@ -89,6 +89,28 @@ for (const id of NUMEROS_SOMBRA) {
 if (NUMEROS_SOMBRA.size) console.log(`números: em modo sombra (não respondem): ${[...NUMEROS_SOMBRA].join(', ')}`)
 if (NUMEROS_ATIVOS.size) console.log(`números: ativos além do principal: ${[...NUMEROS_ATIVOS].join(', ')}`)
 
+// 20/12 (pedido do dono): números em que a própria equipe lê as conversas no
+// app do WhatsApp Business (coexistência), como o 0011. Ali a Sophia não manda
+// resumo pra outro WhatsApp: a conversa inteira já está no aparelho da equipe.
+// Quando ela chamaria a equipe, diz ao cliente que alguém continua ali mesmo, e
+// a resposta de alguém da equipe pelo app pausa a Sophia nesse chat
+// (PAUSA_HUMANO_HORAS). Aceita qualquer id, o principal também.
+const NUMEROS_SEM_RESUMO = new Set(
+  env('WHATSAPP_NUMEROS_SEM_RESUMO')
+    .split(/[\s,;]+/)
+    .map((s) => s.trim())
+    .filter((s) => /^\d+$/.test(s)),
+)
+if (NUMEROS_SEM_RESUMO.size) console.log(`números: sem resumo pra equipe (equipe lê no próprio número): ${[...NUMEROS_SEM_RESUMO].join(', ')}`)
+function semResumo(chatId: string): boolean {
+  return NUMEROS_SEM_RESUMO.has(splitChat(chatId).phoneId)
+}
+// Os números de WhatsApp da própria Sophia (preenchido na inicialização). Um
+// aviso que um número da Sophia manda pro outro (o 4442 avisa o 0011) chega como
+// mensagem comum: não é cliente e não pode ser respondido, senão as duas Sophias
+// conversam entre si.
+const numerosProprios = new Set<string>()
+
 function numeroConhecido(phoneId: string | undefined): boolean {
   return !!phoneId && (phoneId === PHONE_NUMBER_ID || NUMEROS_SOMBRA.has(phoneId) || NUMEROS_ATIVOS.has(phoneId))
 }
@@ -5187,7 +5209,20 @@ async function receberFicha(chatId: string, responseJson: string | undefined, re
   if (ficha.nome) cliente.nome = ficha.nome
   saveClientes()
   console.log(`ficha: recebida — ${fichaCompleta(ficha) ? 'completa' : 'incompleta'} (chatId=${chatId})`)
-  await sendText(chatId, 'Recebi sua ficha, obrigada! 🙂 Seu cadastro já está com a nossa equipe.', replyTo)
+  if (semResumo(chatId)) {
+    // A resposta do formulário não aparece legível no app da equipe: os dados
+    // vão escritos na conversa, que é onde a equipe lê neste número.
+    const linhas = [
+      `Nome: ${ficha.nome}`,
+      ficha.empresa ? `Empresa: ${ficha.empresa}` : '',
+      ficha.documento ? `CPF/CNPJ: ${ficha.documento}` : '',
+      ficha.telefone ? `Telefone: ${ficha.telefone}` : '',
+      ficha.email ? `E-mail: ${ficha.email}` : '',
+      ficha.endereco ? `Endereço: ${ficha.endereco}${ficha.cep ? `, CEP ${ficha.cep}` : ''}` : '',
+      ficha.observacoes ? `Obs.: ${ficha.observacoes}` : '',
+    ].filter(Boolean)
+    await sendText(chatId, `Recebi sua ficha, obrigada! 🙂 Confere se está tudo certo:\n\n${linhas.join('\n')}`, replyTo)
+  } else await sendText(chatId, 'Recebi sua ficha, obrigada! 🙂 Seu cadastro já está com a nossa equipe.', replyTo)
   const temperatura = temperaturaDoCliente(chatId)
   console.log(`ficha: temperatura — ${temperatura.split(':')[0]} (chatId=${chatId})`)
   const esperando = pedidoEsperandoFicha.get(chatId)
@@ -5224,7 +5259,7 @@ async function receberFicha(chatId: string, responseJson: string | undefined, re
 // Returns false while the template is not approved, so the caller falls back
 // to the old one-line notice.
 async function avisarCadastro(chatId: string, ficha: NonNullable<ReturnType<typeof lerFicha>>, temperatura: string, pedidoFechado?: string): Promise<boolean> {
-  if (!EQUIPE_WHATSAPP) return true
+  if (!EQUIPE_WHATSAPP || semResumo(chatId)) return true
   const { to, phoneId } = splitChat(chatId)
   const waba = wabaPorNumero.get(phoneId) || WABA_ID
   const st = await statusModeloAviso(waba, false, MODELO_AVISO_CADASTRO)
@@ -5503,6 +5538,10 @@ async function enviarAvisoEquipe(chatId: string, pushName?: string, motivo?: str
   // equipe" 10 minutos depois. Lembrete só pra quem é cliente esperando.
   if (setor !== 'cadastro' && setor !== 'pendencias' && !/parceri|fornec|compras|comercial/i.test(`${setor ?? ''} ${motivo ?? ''}`))
     agendarLembreteEquipe(chatId, setor === 'pedido-fechado' ? 'pedido' : 'atendimento')
+  if (semResumo(chatId)) {
+    console.log(`aviso-equipe: ${chatId} — número sem resumo, a equipe lê a conversa no próprio app (${setor || 'atendimento'})`)
+    return true
+  }
 
   const { to, phoneId } = splitChat(chatId)
   const nome = clientes[chatId]?.nome || pushName || 'não informado'
@@ -5636,6 +5675,16 @@ function teveConversa(chatId: string): boolean {
   )
 }
 async function mandarParaAtendente(chatId: string, replyTo?: string, pushName?: string): Promise<void> {
+  if (semResumo(chatId)) {
+    logMessage({ direction: 'in', chatId, text: '🙋 Cliente pediu para falar com a equipe', timestamp: Date.now() })
+    const quando = horarioDeAtendimento()
+      ? 'alguém da nossa equipe continua com você aqui mesmo, nesta conversa'
+      : `${emRecesso() ? 'estamos em férias coletivas, e' : 'agora estamos fora do horário, e'} alguém da nossa equipe te responde aqui mesmo ${proximaAbertura()}`
+    await sendText(chatId, `Claro! Já deixei tudo anotado e ${quando}. Se quiser adiantar, pode deixar sua dúvida escrita. 🙂`, replyTo)
+    agendarLembreteEquipe(chatId, 'atendimento')
+    console.log(`atendente: ${chatId} pediu a equipe — número sem resumo, segue no mesmo chat`)
+    return
+  }
   const comConversa = teveConversa(chatId)
   if (comConversa) {
     // Já teve conversa: o relatório vai pro 0011 e o cliente recebe o botão
@@ -5677,6 +5726,8 @@ type TipoLink = 'pedido' | 'acompanhar' | 'atendimento'
 const respondendo = new Set<string>()
 const linkPendente = new Map<string, { tipo: TipoLink; pushName?: string }>()
 const linkAtendenteEm = new Map<string, number>()
+// Números sem resumo: quando o cliente já ouviu que a equipe segue no mesmo chat.
+const avisoAquiEm = new Map<string, number>()
 // 15/12 (pedido do dono): a mesma frase em todo botão do atendente.
 const MENSAGEM_PRO_ATENDENTE = 'Oi! Vim pela Sophia, da Quick Gráfica, e estou precisando da sua ajuda.'
 function mensagemProAtendente(_tipo: TipoLink, _pushName?: string): string {
@@ -5695,6 +5746,26 @@ async function enviarLinkAposAviso(chatId: string, tipo: TipoLink, pushName?: st
   }
   // 15/12: mais curta, em linhas separadas, e o obrigada só no fim.
   const fora = horarioDeAtendimento() ? '' : ` ${emRecesso() ? 'Estamos em férias coletivas, e a equipe' : 'Agora estamos fora do horário, e a equipe'} responde ${proximaAbertura()}.`
+  if (semResumo(chatId)) {
+    // Sem botão pra outro WhatsApp: a equipe continua aqui mesmo.
+    if ((avisoAquiEm.get(chatId) ?? 0) >= ini) return
+    const abreAqui =
+      tipo === 'pedido'
+        ? 'Parabéns pelo pedido! 🎉\nJá deixei tudo anotado pro nosso atendimento.'
+        : tipo === 'acompanhar'
+          ? 'Perfeito! Já deixei anotado que você quer saber do seu pedido.'
+          : 'Perfeito! Já deixei anotado o que a gente conversou.'
+    const r = await sendText(
+      chatId,
+      `${abreAqui}${fora}\n\nAlguém da nossa equipe continua com você aqui mesmo, nesta conversa. Se precisar de mais alguma coisa, estou à disposição.\n\nMuito obrigada! 😊`,
+      replyTo,
+    )
+    if (r.ok) {
+      avisoAquiEm.set(chatId, Date.now())
+      console.log(`atendente: ${chatId} avisado que a equipe segue no mesmo chat (${tipo})`)
+    }
+    return
+  }
   const abre =
     tipo === 'pedido'
       ? `Parabéns pelo pedido! 🎉\nJá encaminhei tudo pro nosso atendimento.${fora}`
@@ -5726,7 +5797,7 @@ async function enviarLinkPendente(chatId: string): Promise<void> {
 }
 
 async function enviarBotaoAtendente(chatId: string, texto: string, replyTo?: string, mensagem?: string): Promise<boolean> {
-  if (!ATENDENTE_WHATSAPP) return false
+  if (!ATENDENTE_WHATSAPP || semResumo(chatId)) return false
   const url = `https://wa.me/${ATENDENTE_WHATSAPP}?text=${encodeURIComponent(mensagem ?? MENSAGEM_PRO_ATENDENTE)}`
   const body: Record<string, unknown> = {
     messaging_product: 'whatsapp',
@@ -7170,6 +7241,8 @@ function runAiTool(tu: Anthropic.Messages.ToolUseBlock, chatId: string, pushName
         }
       }
       void avisarEquipe(chatId, pushName, [setor && `[${setor}]`, motivo].filter(Boolean).join(' ') || undefined, setor)
+      if (semResumo(chatId))
+        return `Anotado pra equipe${setor ? ` (setor: ${setor})` : ''}. Diga ao cliente numa frase curta que já passou pra equipe e que alguém continua com ele aqui mesmo, nesta conversa. Não agradeça: logo depois da sua resposta o sistema manda o agradecimento.`
       return `Equipe avisada${setor ? ` (setor: ${setor})` : ''}. Diga ao cliente numa frase curta que já passou pra equipe. Não diga que respondem por aqui nem agradeça: logo depois da sua resposta o sistema manda o agradecimento com o botão pra ele falar direto com o atendente.`
     }
     if (tu.name === 'buscar_catalogo') {
@@ -9485,6 +9558,12 @@ function parseMessages(payload: WaWebhookPayload): Promise<void>[] {
           void equipeEscreveu(numero).catch((err) => console.error('aviso-equipe: reenvio em texto:', err))
           continue
         }
+        // Outro número da própria Sophia (ex.: o resumo do 4442 chegando no
+        // 0011): a equipe lê no app, a Sophia não responde.
+        if (numerosProprios.has(msg.from) || (msg.type === 'text' && /Aviso automático da Sophia\.?\s*$/.test(msg.text?.body ?? ''))) {
+          console.log(`webhook: mensagem de um número da própria Sophia (${telefoneLegivel(msg.from)}) no ${numero} — ignorada`)
+          continue
+        }
         // Every chat-scoped thing below (log, history, customer notes, pending
         // buttons, bursts) uses this key; only the primary number keeps the
         // bare customer number.
@@ -11249,6 +11328,21 @@ async function graphGet(path: string): Promise<{ status: number; data: any }> {
   return { status: res.status, data }
 }
 
+async function carregarNumerosProprios(): Promise<void> {
+  for (const id of new Set([PHONE_NUMBER_ID, ...NUMEROS_ATIVOS, ...NUMEROS_SOMBRA, ...NUMEROS_SEM_RESUMO])) {
+    if (!id) continue
+    try {
+      const r = await graphGet(`${id}?fields=display_phone_number`)
+      const tel = String(r.data?.display_phone_number ?? '').replace(/\D/g, '')
+      if (tel) numerosProprios.add(tel)
+      else console.log(`números: não consegui ler o telefone de ${id} (${r.status})`)
+    } catch (err) {
+      console.error(`números: telefone de ${id}:`, (err as Error).message)
+    }
+  }
+  console.log(`números: telefones da Sophia (mensagem deles é ignorada): ${[...numerosProprios].map(telefoneLegivel).join(', ') || 'nenhum'}`)
+}
+
 async function checarLigacaoMeta(): Promise<void> {
   try {
     const dbg = await graphGet(`debug_token?input_token=${encodeURIComponent(ACCESS_TOKEN)}`)
@@ -11315,6 +11409,7 @@ serve({ fetch: app.fetch, port: PORT }, (info) => {
   if (WABA_ID) garantirModelosPedido(WABA_ID)
   if (WABA_ID) void garantirFichaCadastro(WABA_ID)
   void checarLigacaoMeta()
+  void carregarNumerosProprios()
   setInterval(() => void checarLigacaoMeta(), 30 * 60 * 1000)
   // Load the live catalog after the port is open, so a slow or failing API
   // never delays or blocks startup — the static snapshot answers until it
