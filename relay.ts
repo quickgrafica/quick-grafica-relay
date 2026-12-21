@@ -1617,6 +1617,22 @@ function logCamposDeFrete(produtos: ApiProduct[]): void {
     if (comValor.length && exemplos.length < 4) exemplos.push({ id: p.id, titulo: p.titulo, formato: p.formato, ...Object.fromEntries(comValor) })
   }
   console.log(`frete-campos: com valor ${JSON.stringify(Object.fromEntries(contagem))} de ${produtos.length} produtos; exemplos ${JSON.stringify(exemplos).slice(0, 2000)}`)
+  // 21/12: peso sits on each price tier and "medidas" on some products. One
+  // line per family with the tiers whole (quantity and weight side by side),
+  // so the unit and what the weight covers can be read.
+  const familias = [/cart(a|ã)o de visita promocional/i, /panfleto/i, /^banner$/i, /backdrop|lona/i, /adesivo por folha|adesivo cartela/i, /caneca/i, /placa|pvc/i]
+  for (const re of familias) {
+    const p = produtos.find((x) => re.test(x.titulo ?? ''))
+    if (!p) continue
+    const bruto = p as unknown as Record<string, unknown>
+    const faixas = (Array.isArray(bruto.preco) ? bruto.preco : Object.values((bruto.preco as Record<string, unknown>) ?? {}))
+      .slice(0, 8)
+      .map((t) => {
+        const f = (t ?? {}) as Record<string, unknown>
+        return { qtde: f.qtde, de: f.de, ate: f.ate, preco: f.preco_atual ?? f.preco_unit ?? f.preco_metro, peso: f.peso, embalagem: f.embalagem }
+      })
+    console.log(`frete-campos: ${p.id} "${p.titulo}" ${p.formato ?? ''} faixas ${JSON.stringify(faixas)} medidas ${JSON.stringify(bruto.medidas ?? null)}`)
+  }
 }
 
 let catalogSource = 'estático (catalogo.md)'
