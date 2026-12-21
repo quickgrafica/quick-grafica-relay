@@ -1587,6 +1587,38 @@ async function fetchApiPage(
   }
 }
 
+// 21/12: the owner says each product's weight and size are filled in on the
+// site (that is what its own Frenet quote uses). Which fields hold them, and
+// in which unit, is not known yet: logged once per load — names, how many
+// products have a value, and three examples — so the freight can switch to the
+// site's numbers instead of the estimate. Product data only, nothing personal.
+let camposDeFreteLogados = false
+// The panel's export shows them inside the price block
+// (preco[demanda][medidas][largura|altura|comprimento|peso]), so the search
+// goes into nested objects too, not only the top-level fields.
+function camposDeFrete(v: unknown, caminho = '', fundo = 0, saida: Record<string, unknown> = {}): Record<string, unknown> {
+  if (!v || typeof v !== 'object' || fundo > 4) return saida
+  for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
+    const aqui = caminho ? `${caminho}.${k}` : k
+    if (x && typeof x === 'object') camposDeFrete(x, aqui, fundo + 1, saida)
+    else if (/peso|altura|largura|comprimento|profund|dimens|medida|frete|embal|entrega|cubag/i.test(aqui) && !/^variacoes/.test(aqui)) saida[aqui] = x
+  }
+  return saida
+}
+function logCamposDeFrete(produtos: ApiProduct[]): void {
+  if (camposDeFreteLogados) return
+  camposDeFreteLogados = true
+  const contagem = new Map<string, number>()
+  const exemplos: Record<string, unknown>[] = []
+  for (const p of produtos) {
+    const campos = Object.entries(camposDeFrete(p)).map(([k, v]) => [k.replace(/\.\d+\./g, '.N.'), v] as const)
+    const comValor = campos.filter(([, v]) => v !== null && v !== '' && v !== 0 && v !== '0' && v !== '0.00')
+    for (const [k] of comValor) contagem.set(k, (contagem.get(k) ?? 0) + 1)
+    if (comValor.length && exemplos.length < 4) exemplos.push({ id: p.id, titulo: p.titulo, formato: p.formato, ...Object.fromEntries(comValor) })
+  }
+  console.log(`frete-campos: com valor ${JSON.stringify(Object.fromEntries(contagem))} de ${produtos.length} produtos; exemplos ${JSON.stringify(exemplos).slice(0, 2000)}`)
+}
+
 let catalogSource = 'estático (catalogo.md)'
 let catalogLoadedAt = 0
 let catalogLastError = ''
@@ -1659,6 +1691,7 @@ async function loadCatalogFromApi(forcar = false): Promise<{ ok: boolean; produt
     catalogLoadedAt = Date.now()
     catalogLastError = ''
     console.log(`catálogo: carregado da API — ${usable.length} produtos de ${all.length} registros`)
+    logCamposDeFrete(usable)
     return { ok: true, produtos: usable.length }
   } catch (err) {
     // Keep whatever catalog is already loaded rather than leaving the assistant
