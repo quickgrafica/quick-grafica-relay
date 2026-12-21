@@ -3400,6 +3400,188 @@ async function cotarFrete(cepBruto: string, valorPedido: number, itens: ItemFret
   return texto
 }
 
+// --- Motoboy pela Uber Direct (21/12, pedido do dono) ---
+// When the customer picks Motoboy/Uber, Sophia quotes the ride from the office
+// to the customer's address and gives the value and the trip time. Only the
+// quote (POST /v1/customers/{id}/delivery_quotes): this code never creates a
+// delivery — calling the courier stays with the team, on the day the order is
+// ready. Credentials live only in the Railway variables UBER_CUSTOMER_ID,
+// UBER_CLIENT_ID and UBER_CLIENT_SECRET; without them the tool is not offered
+// and motoboy goes to the team as before.
+// API as developer.uber.com/docs/deliveries describes it: OAuth token from
+// https://auth.uber.com/oauth/v2/token (client_credentials, scope
+// eats.deliveries, valid 30 days, 100 per hour — so it is cached); addresses
+// go as JSON-encoded strings; fee comes in centavos, duration in minutes, and
+// a quote is valid for 15 minutes.
+const UBER_CUSTOMER_ID = env('UBER_CUSTOMER_ID')
+const UBER_CLIENT_ID = env('UBER_CLIENT_ID')
+const UBER_CLIENT_SECRET = env('UBER_CLIENT_SECRET')
+const UBER_ATIVO = !!(UBER_CUSTOMER_ID && UBER_CLIENT_ID && UBER_CLIENT_SECRET)
+const UBER_RETIRADA = {
+  street_address: ['Rua São Fidélis, 701'],
+  city: 'Belo Horizonte',
+  state: 'MG',
+  zip_code: '31070-020',
+  country: 'BR',
+}
+const UBER_CACHE_MS = 10 * 60 * 1000
+const motoboyCache = new Map<string, { at: number; texto: string }>()
+let uberToken: { valor: string; expira: number } | undefined
+
+async function tokenUber(renovar = false): Promise<string> {
+  if (!renovar && uberToken && Date.now() < uberToken.expira) return uberToken.valor
+  const corpo = new URLSearchParams({
+    client_id: UBER_CLIENT_ID,
+    client_secret: UBER_CLIENT_SECRET,
+    grant_type: 'client_credentials',
+    scope: 'eats.deliveries',
+  })
+  const res = await fetch('https://auth.uber.com/oauth/v2/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: corpo.toString(),
+    signal: AbortSignal.timeout(15_000),
+  })
+  const bruto = await res.text()
+  if (!res.ok) throw new Error(`token HTTP ${res.status}: ${bruto.slice(0, 200)}`)
+  const d = JSON.parse(bruto) as { access_token?: string; expires_in?: number }
+  if (!d.access_token) throw new Error(`token sem access_token: ${bruto.slice(0, 200)}`)
+  // Renewed a day before it runs out.
+  const vida = (Number(d.expires_in) || 2_592_000) * 1000
+  uberToken = { valor: d.access_token, expira: Date.now() + Math.max(60_000, vida - 24 * 60 * 60 * 1000) }
+  return uberToken.valor
+}
+
+// The form has no state field; the CEP tells it.
+function ufDoCep(cep: string): string {
+  const n = Number(cep.slice(0, 5))
+  const faixas: [number, number, string][] = [
+    [1000, 19999, 'SP'], [20000, 28999, 'RJ'], [29000, 29999, 'ES'], [30000, 39999, 'MG'], [40000, 48999, 'BA'],
+    [49000, 49999, 'SE'], [50000, 56999, 'PE'], [57000, 57999, 'AL'], [58000, 58999, 'PB'], [59000, 59999, 'RN'],
+    [60000, 63999, 'CE'], [64000, 64999, 'PI'], [65000, 65999, 'MA'], [66000, 68899, 'PA'], [68900, 68999, 'AP'],
+    [69000, 69299, 'AM'], [69300, 69399, 'RR'], [69400, 69899, 'AM'], [69900, 69999, 'AC'], [70000, 72799, 'DF'],
+    [72800, 72999, 'GO'], [73000, 73699, 'DF'], [73700, 76799, 'GO'], [76800, 76999, 'RO'], [77000, 77999, 'TO'],
+    [78000, 78899, 'MT'], [79000, 79999, 'MS'], [80000, 87999, 'PR'], [88000, 89999, 'SC'], [90000, 99999, 'RS'],
+  ]
+  return faixas.find(([a, b]) => n >= a && n <= b)?.[2] ?? ''
+}
+
+interface EnderecoMotoboy {
+  rua?: string
+  numero?: string
+  bairro?: string
+  cidade?: string
+  cep?: string
+}
+
+const MOTOBOY_SEM_COTACAO =
+  'Não invente valor nem tempo do motoboy: diga numa frase que a equipe calcula a entrega e confirma por aqui, chame chamar_equipe com quando="no_pedido" (motivo: "motoboy: <endereço>") e siga o pedido.'
+
+// The address the model passed, completed with the form when it is the same
+// CEP (or when the model passed nothing).
+function enderecoParaMotoboy(dado: EnderecoMotoboy, ficha?: FichaCadastro): EnderecoMotoboy {
+  const s = (x: unknown) => (typeof x === 'string' || typeof x === 'number' ? String(x).trim() : '')
+  const e = { rua: s(dado.rua), numero: s(dado.numero), bairro: s(dado.bairro), cidade: s(dado.cidade), cep: s(dado.cep).replace(/\D/g, '') }
+  const cepFicha = (ficha?.cep ?? '').replace(/\D/g, '')
+  const vazio = !e.rua && !e.numero && !e.bairro && !e.cep
+  if (ficha && (vazio || (e.cep && e.cep === cepFicha))) {
+    return {
+      rua: e.rua || ficha.rua || (ficha.rua ? '' : ficha.endereco),
+      numero: e.numero || ficha.numero || '',
+      bairro: e.bairro || ficha.bairro || '',
+      cidade: e.cidade || ficha.cidade || '',
+      cep: e.cep || cepFicha,
+    }
+  }
+  return e
+}
+
+async function cotarMotoboy(dado: EnderecoMotoboy, ficha?: FichaCadastro): Promise<string> {
+  if (!UBER_ATIVO) return `Cotação de motoboy desligada. ${MOTOBOY_SEM_COTACAO}`
+  const e = enderecoParaMotoboy(dado, ficha)
+  const cep = e.cep ?? ''
+  if (cep.length !== 8 || !e.rua) {
+    return 'Falta o endereço de entrega (rua, número e CEP). Se a ficha ainda não voltou, diga numa frase que, com a ficha preenchida, você já calcula o motoboy; não peça o endereço por escrito.'
+  }
+  const cepFmt = `${cep.slice(0, 5)}-${cep.slice(5)}`
+  const linha1 = [e.rua, e.numero].filter(Boolean).join(', ')
+  const entrega = {
+    street_address: [e.bairro ? `${linha1} - ${e.bairro}` : linha1],
+    city: e.cidade || 'Belo Horizonte',
+    state: ufDoCep(cep) || 'MG',
+    zip_code: cepFmt,
+    country: 'BR',
+  }
+  const corpo = JSON.stringify({ pickup_address: JSON.stringify(UBER_RETIRADA), dropoff_address: JSON.stringify(entrega) })
+  const guardado = motoboyCache.get(corpo)
+  if (guardado && Date.now() - guardado.at < UBER_CACHE_MS) return guardado.texto
+  const url = `https://api.uber.com/v1/customers/${encodeURIComponent(UBER_CUSTOMER_ID)}/delivery_quotes`
+  let data: Record<string, unknown> = {}
+  try {
+    let tentativa = 0
+    for (;;) {
+      const token = await tokenUber(tentativa > 0)
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: corpo,
+        signal: AbortSignal.timeout(15_000),
+      })
+      const bruto = await res.text()
+      // An expired or revoked token: one new token, one more try.
+      if (res.status === 401 && tentativa === 0) { tentativa++; continue }
+      try { data = JSON.parse(bruto) as Record<string, unknown> } catch { data = {} }
+      if (!res.ok) {
+        const codigo = String(data.code ?? '')
+        console.error(`uber: cotação HTTP ${res.status} (CEP ${cep.slice(0, 5)}xxx) ${codigo}: ${bruto.slice(0, 300)}`)
+        if (/undeliverable|unknown_location|address|invalid_params/i.test(codigo)) {
+          return `A Uber não atende esse endereço pelo motoboy agora (CEP ${cepFmt}). ${MOTOBOY_SEM_COTACAO}`
+        }
+        return `A cotação do motoboy falhou agora. ${MOTOBOY_SEM_COTACAO}`
+      }
+      break
+    }
+  } catch (err) {
+    console.error(`uber: cotação sem resposta (CEP ${cep.slice(0, 5)}xxx):`, err)
+    return `A cotação do motoboy falhou agora. ${MOTOBOY_SEM_COTACAO}`
+  }
+  const taxa = toNumber(data.fee) / 100
+  const moeda = String(data.currency_type ?? data.currency ?? '').toUpperCase()
+  const total = Math.round(toNumber(data.duration))
+  const ateColeta = Math.round(toNumber(data.pickup_duration))
+  const trajeto = Number.isFinite(total) && Number.isFinite(ateColeta) && total > ateColeta ? total - ateColeta : total
+  console.log(`uber: CEP ${cep.slice(0, 5)}xxx → ${Number.isFinite(taxa) ? brl(taxa) : '?'} ${moeda}, ${total} min no total (${ateColeta} até a coleta), cotação ${String(data.id ?? '').slice(0, 12)}`)
+  if (!Number.isFinite(taxa) || taxa <= 0 || (moeda && moeda !== 'BRL')) {
+    return `A Uber não trouxe um valor válido pro motoboy (CEP ${cepFmt}). ${MOTOBOY_SEM_COTACAO}`
+  }
+  const texto = [
+    `MOTOBOY CALCULADO (Uber) pro CEP ${cepFmt} — use exatamente este valor:`,
+    `- Entrega por motoboy: ${brl(taxa)}${Number.isFinite(trajeto) && trajeto > 0 ? `, cerca de ${trajeto} min de trajeto depois que o motoboy pega o pedido no escritório` : ''}.`,
+    '- É o valor de agora: a equipe chama o motoboy quando o pedido fica pronto e confirma o valor do dia. Diga isso numa frase curta.',
+    '- O motoboy sai depois da produção: o prazo é o da produção, com a entrega no mesmo dia em que fica pronto.',
+    '- Peça grande (lona, backdrop ou placa com mais de 1 m) ou muitas caixas: diga que a equipe confirma o veículo e chame chamar_equipe com quando="no_pedido".',
+    '- Escolhido, o motoboy entra como linha da entrega no resumo e soma no total. Não explique como o valor é calculado.',
+  ].join('\n')
+  motoboyCache.set(corpo, { at: Date.now(), texto })
+  return texto
+}
+
+// At start, with the credentials in place, one quote to a fixed public
+// address in BH (Prefeitura, Av. Afonso Pena, 1212) so the log shows whether
+// the account answers. No delivery is created.
+async function testarUberNoInicio(): Promise<void> {
+  if (!UBER_ATIVO) {
+    console.log('uber: credenciais faltando (UBER_CUSTOMER_ID, UBER_CLIENT_ID, UBER_CLIENT_SECRET) — motoboy segue com a equipe')
+    return
+  }
+  try {
+    const t = await cotarMotoboy({ rua: 'Avenida Afonso Pena', numero: '1212', bairro: 'Centro', cidade: 'Belo Horizonte', cep: '30130005' })
+    console.log(`uber-teste: ${t.split('\n').slice(0, 2).join(' | ')}`)
+  } catch (err) {
+    console.error('uber-teste: falhou:', err)
+  }
+}
+
 const AI_TOOLS: Anthropic.Messages.Tool[] = [
   {
     name: 'buscar_catalogo',
@@ -3604,10 +3786,25 @@ const AI_TOOLS: Anthropic.Messages.Tool[] = [
       required: ['cep', 'valor_pedido', 'itens'],
     },
   },
+  {
+    name: 'calcular_motoboy',
+    description:
+      'Valor e tempo do motoboy pela Uber, do escritório até o endereço do cliente. Use quando ele escolher Motoboy/Uber e você tiver o endereço; sem campos, usa o endereço da ficha. Nunca estime o motoboy de cabeça.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        rua: { type: 'string', description: 'Só se ele disse um endereço diferente do da ficha.' },
+        numero: { type: 'string' },
+        bairro: { type: 'string' },
+        cidade: { type: 'string' },
+        cep: { type: 'string', description: 'CEP de entrega, 8 números.' },
+      },
+    },
+  },
 ]
 // Without the token the freight tool is not offered at all, so the model keeps
 // the old rule (the team quotes the delivery) instead of promising a number.
-const AI_TOOLS_ATIVAS = FRENET_TOKEN ? AI_TOOLS : AI_TOOLS.filter((t) => t.name !== 'calcular_frete')
+const AI_TOOLS_ATIVAS = AI_TOOLS.filter((t) => (t.name !== 'calcular_frete' || FRENET_TOKEN) && (t.name !== 'calcular_motoboy' || UBER_ATIVO))
 
 // Built per request rather than once at startup: the catalog is reloaded from
 // the API every few hours and its category list changes with it. Frozen at
@@ -4175,8 +4372,12 @@ function clienteContext(chatId: string): string | undefined {
   const comCep = FRENET_TOKEN && cepFicha.length === 8
     ? `${cadastro} CEP de entrega da ficha: ${cepFicha.slice(0, 5)}-${cepFicha.slice(5)}${info.ficha?.cidade ? ` (${info.ficha.cidade})` : ''} — use no calcular_frete quando ele escolher Correios, a não ser que diga outro endereço.`
     : cadastro
-  if (info.totalConversas <= 1) return comCep
-  const partes = [`Cliente já falou com a Quick Gráfica antes (${info.totalConversas}x ao todo).`, comCep]
+  // 21/12: with the address the assistant quotes the motoboy (calcular_motoboy).
+  const comEndereco = UBER_ATIVO && cepFicha.length === 8 && (info.ficha?.rua || info.ficha?.endereco)
+    ? `${comCep} Endereço da ficha: ${info.ficha?.endereco} — use no calcular_motoboy (sem campos) quando ele escolher Motoboy/Uber, a não ser que diga outro endereço.`
+    : comCep
+  if (info.totalConversas <= 1) return comEndereco
+  const partes = [`Cliente já falou com a Quick Gráfica antes (${info.totalConversas}x ao todo).`, comEndereco]
   if (info.notas.length) {
     // On 17/11 an "Oi" after a week was answered with the old order ("pra
     // seguir com os 100 adesivos...") because these notes read like an open
@@ -5670,6 +5871,7 @@ async function receberFicha(chatId: string, responseJson: string | undefined, re
 // order is still open — Sophia quotes the freight now and goes on to the
 // summary, instead of leaving the delivery "sob consulta".
 async function freteDepoisDaFicha(chatId: string, pushName?: string): Promise<void> {
+  if (await motoboyDepoisDaFicha(chatId, pushName)) return
   const correios = escolheuCorreios.get(chatId)
   if (!FRENET_TOKEN || !correios || Date.now() - correios > NOVA_CONVERSA_GAP_MS) return
   // Closed after choosing Correios: the freight already went to the team in
@@ -5684,6 +5886,25 @@ async function freteDepoisDaFicha(chatId: string, pushName?: string): Promise<vo
   const seq = logMessage({ direction: 'in', chatId, text: '📦 Ficha recebida — calcular o frete', timestamp: Date.now() })
   console.log(`frete: ficha com CEP depois de Correios — calculando (chatId=${chatId})`)
   await handleWithAI(chatId, '', nota, seq, pushName)
+}
+
+// 21/12: the same for Motoboy/Uber — the form came back with the address and
+// the order is still open, so Sophia quotes the ride now.
+async function motoboyDepoisDaFicha(chatId: string, pushName?: string): Promise<boolean> {
+  const quando = escolheuMotoboy.get(chatId)
+  if (!UBER_ATIVO || !quando || Date.now() - quando > NOVA_CONVERSA_GAP_MS) return false
+  if ((recentlyClosed.get(chatId) ?? 0) > quando) return false
+  const ficha = clientes[chatId]?.ficha
+  const cep = (ficha?.cep ?? '').replace(/\D/g, '')
+  if (cep.length !== 8 || !(ficha?.rua || ficha?.endereco)) return false
+  escolheuMotoboy.delete(chatId)
+  const cotado = motoboyCotado.get(chatId)
+  if (cotado && cotado.cep === cep && cotado.at > quando) return true
+  const nota = `[sistema: o cliente preencheu a ficha; endereço de entrega ${ficha?.endereco}, CEP ${cep.slice(0, 5)}-${cep.slice(5)}. Calcule o motoboy com calcular_motoboy (sem campos) e siga o pedido.]`
+  const seq = logMessage({ direction: 'in', chatId, text: '🛵 Ficha recebida — calcular o motoboy', timestamp: Date.now() })
+  console.log(`uber: ficha com endereço depois de Motoboy/Uber — calculando (chatId=${chatId})`)
+  await handleWithAI(chatId, '', nota, seq, pushName)
+  return true
 }
 
 async function receberFichaInterno(chatId: string, responseJson: string | undefined, replyTo?: string, pushName?: string): Promise<void> {
@@ -7791,6 +8012,11 @@ async function runAiTool(tu: Anthropic.Messages.ToolUseBlock, chatId: string, pu
     if (tu.name === 'salvar_nota_cliente') {
       return salvarNotaCliente(chatId, typeof input.nota === 'string' ? input.nota : '')
     }
+    if (tu.name === 'calcular_motoboy') {
+      const texto = await cotarMotoboy(input as EnderecoMotoboy, clientes[chatId]?.ficha)
+      if (texto.startsWith('MOTOBOY CALCULADO')) motoboyCotado.set(chatId, { cep: enderecoParaMotoboy(input as EnderecoMotoboy, clientes[chatId]?.ficha).cep ?? '', at: Date.now() })
+      return texto
+    }
     if (tu.name === 'calcular_frete') {
       const cep = typeof input.cep === 'string' || typeof input.cep === 'number' ? String(input.cep) : ''
       const texto = await cotarFrete(cep, Number(input.valor_pedido), Array.isArray(input.itens) ? (input.itens as ItemFrete[]) : [])
@@ -8842,6 +9068,10 @@ const escolheuCorreios = new Map<string, number>()
 // Last freight quoted per chat, so a form filled after Sophia already quoted
 // that same CEP does not quote it a second time.
 const freteCotado = new Map<string, { cep: string; at: number }>()
+// The same for Motoboy/Uber (21/12): chosen → the form comes back with the
+// address → Sophia quotes the ride (calcular_motoboy).
+const escolheuMotoboy = new Map<string, number>()
+const motoboyCotado = new Map<string, { cep: string; at: number }>()
 
 // Motoboy/Uber or Correios chosen (button or a short typed answer).
 function escolheuEntrega(texto: string): boolean {
@@ -8878,6 +9108,7 @@ async function handleWithAI(chatId: string, wamid: string, userText: string, seq
     respondendo.delete(chatId)
   }
   if (escolheuEntrega(userText) && /correios|sedex/i.test(userText) && !/R\$/.test(userText)) escolheuCorreios.set(chatId, Date.now())
+  if (escolheuEntrega(userText) && /motoboy|uber/i.test(userText) && !/correios|sedex|R\$/i.test(userText)) escolheuMotoboy.set(chatId, Date.now())
   if (escolheuEntrega(userText) && (await talvezEnviarFicha(chatId, 'entrega'))) {
     console.log(`ficha: enviada pela entrega escolhida (chatId=${chatId})`)
   }
@@ -11983,6 +12214,7 @@ serve({ fetch: app.fetch, port: PORT }, (info) => {
   void checarLigacaoMeta()
   void carregarNumerosProprios()
   setInterval(() => void checarLigacaoMeta(), 30 * 60 * 1000)
+  setTimeout(() => void testarUberNoInicio(), 20 * 1000)
   // Load the live catalog after the port is open, so a slow or failing API
   // never delays or blocks startup — the static snapshot answers until it
   // lands, and keeps answering if it never does.
