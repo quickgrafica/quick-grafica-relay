@@ -1593,6 +1593,7 @@ async function fetchApiPage(
 // products have a value, and three examples — so the freight can switch to the
 // site's numbers instead of the estimate. Product data only, nothing personal.
 let camposDeFreteLogados = false
+let pacotesDeExemploLogados = false
 // The panel's export shows them inside the price block
 // (preco[demanda][medidas][largura|altura|comprimento|peso]), so the search
 // goes into nested objects too, not only the top-level fields.
@@ -1632,6 +1633,24 @@ function logCamposDeFrete(produtos: ApiProduct[]): void {
         return { qtde: f.qtde, de: f.de, ate: f.ate, preco: f.preco_atual ?? f.preco_unit ?? f.preco_metro, peso: f.peso, embalagem: f.embalagem }
       })
     console.log(`frete-campos: ${p.id} "${p.titulo}" ${p.formato ?? ''} faixas ${JSON.stringify(faixas)} medidas ${JSON.stringify(bruto.medidas ?? null)}`)
+  }
+}
+
+// After a load, a few packages worked out from the site, so the rules can be
+// checked in the log before the Frenet token goes in (no quote is made here).
+function logPacotesDeExemplo(): void {
+  const casos: ItemFrete[] = [
+    { produto: 'Cartão de visita Promocional', formato: '9x5cm', quantidade: 1000 },
+    { produto: 'Adesivo por Folha - A3', quantidade: 3 },
+    { produto: 'Banner Personalizado', quantidade: 2, largura_cm: 80, altura_cm: 120 },
+  ]
+  for (const c of casos) {
+    try {
+      const site = pacoteDoSite(c)
+      console.log(`frete-exemplo: ${c.produto} x${c.quantidade} → ${JSON.stringify(site === 'm2' ? estimarPacote(c) : site)}`)
+    } catch (err) {
+      console.error(`frete-exemplo: ${c.produto} falhou:`, err)
+    }
   }
 }
 
@@ -1708,6 +1727,10 @@ async function loadCatalogFromApi(forcar = false): Promise<{ ok: boolean; produt
     catalogLastError = ''
     console.log(`catálogo: carregado da API — ${usable.length} produtos de ${all.length} registros`)
     logCamposDeFrete(usable)
+    if (!pacotesDeExemploLogados) {
+      pacotesDeExemploLogados = true
+      logPacotesDeExemplo()
+    }
     return { ok: true, produtos: usable.length }
   } catch (err) {
     // Keep whatever catalog is already loaded rather than leaving the assistant
@@ -3083,10 +3106,12 @@ const freteCache = new Map<string, { at: number; texto: string }>()
 interface ItemFrete {
   produto: string
   quantidade: number
-  largura_cm: number
-  altura_cm: number
+  largura_cm?: number
+  altura_cm?: number
   gramatura?: number
   folhas_por_peca?: number
+  formato?: string
+  cores?: string
 }
 interface Pacote { pesoKg: number; comprimento: number; largura: number; altura: number; como: string }
 
@@ -3160,6 +3185,84 @@ function estimarPacote(it: ItemFrete): Pacote | string {
   return `sem regra de embalagem para "${it.produto}"`
 }
 
+// 21/12 (regras do dono): o peso vem do cadastro do site sempre que der.
+// - Produto de quantidade fixa (50, 100, 500, 1000...): o peso da faixa é o
+//   do pacote inteiro, como está lá — não multiplica.
+// - Produto por unidade (folha, cartela: 1, 3, 4 folhas): as medidas e o peso
+//   do cadastro são de uma unidade e somam pela quantidade.
+// - Faixa e banner (por m²): calcula cada peça (estimarPacote) e soma.
+// - Na dúvida (produto não achado, faixa sem peso, quantidade fora das
+//   faixas, versões com pesos muito diferentes), não calcula: vai pra equipe.
+// Peso em kg e medidas em cm, como no export do painel (folha de adesivo:
+// 25 x 0,02 x 35 cm, 0,055 kg).
+interface MedidasSite { l: number; a: number; c: number; peso: number }
+function medidasDoSite(p: ApiProduct): MedidasSite | undefined {
+  const m = (p as unknown as { medidas?: Record<string, unknown> }).medidas
+  if (!m || typeof m !== 'object') return undefined
+  const r = { l: toNumber(m.l), a: toNumber(m.a), c: toNumber(m.c), peso: toNumber(m.peso) }
+  return r.peso > 0 ? r : undefined
+}
+
+function pacoteDoSite(it: ItemFrete): Pacote | string | 'm2' {
+  const nome = normalize(it.produto ?? '').trim()
+  if (!nome) return 'sem o nome do produto'
+  let achados = CATALOG_ENTRIES.filter((e) => e.api && normalize(e.heading).trim() === nome)
+  if (!achados.length) return `não achei "${it.produto}" no cadastro do site`
+  const filtra = (campo: 'formato' | 'cores', valor?: string) => {
+    const v = normalize(valor ?? '').replace(/\s+/g, '')
+    if (!v) return
+    const f = achados.filter((e) => normalize(String(e.api?.[campo] ?? '')).replace(/\s+/g, '').includes(v))
+    if (f.length) achados = f
+  }
+  filtra('formato', it.formato)
+  filtra('cores', it.cores)
+  const q = Math.max(1, Math.round(Number(it.quantidade) || 0))
+  const p0 = achados[0].api!
+  if (m2Config(p0)) return 'm2' // por m²: cada peça pela conta da embalagem
+  const tiers = priceTiers(p0)
+  if (!tiers.length) return `"${it.produto}" sem tabela de preço pra ler o peso`
+  if (tiers[0].perUnit) {
+    // Por unidade: medidas de uma unidade, somadas.
+    const ms = achados.map((e) => medidasDoSite(e.api!)).filter((m): m is MedidasSite => !!m)
+    if (!ms.length) return `"${it.produto}" sem peso no cadastro`
+    const m = ms.reduce((x, y) => (y.peso > x.peso ? y : x))
+    const [maior, menor] = [Math.max(m.l, m.c), Math.min(m.l, m.c)]
+    const h = m.a * q
+    const colunas = Math.max(1, Math.ceil(h / 30))
+    return {
+      pesoKg: m.peso * q,
+      comprimento: maior,
+      largura: menor * colunas,
+      altura: Math.max(2, h / colunas),
+      como: `site: ${q} un de ${m.peso} kg (${m.l}x${m.c}x${m.a} cm)`,
+    }
+  }
+  // Quantidade fixa: o peso da faixa daquela quantidade, sem multiplicar.
+  const pesos: number[] = []
+  for (const e of achados) {
+    const faixa = asArray<Record<string, unknown>>((e.api as unknown as { preco?: unknown }).preco).find(
+      (t) => t && typeof t === 'object' && toNumber(t.qtde) === q,
+    )
+    const peso = faixa ? toNumber(faixa.peso) : NaN
+    if (Number.isFinite(peso) && peso > 0) pesos.push(peso)
+  }
+  if (!pesos.length) return `"${it.produto}" sem peso cadastrado pra ${q} un (ou ${q} não é uma faixa da tabela)`
+  const maxP = Math.max(...pesos)
+  if (Math.min(...pesos) < maxP * 0.75) return `"${it.produto}" tem versões com pesos diferentes pra ${q} un`
+  // The site gives the weight only; the box comes from the format and the
+  // weight (paper density), or from the product's medidas when it has them.
+  const m = medidasDoSite(p0)
+  const fmt = (String(p0.formato ?? '').match(/(\d+(?:[.,]\d+)?)\s*x\s*(\d+(?:[.,]\d+)?)/) ?? []).slice(1).map((x) => Number(x.replace(',', '.')))
+  const [fa, fb] = fmt.length === 2 ? fmt : [Number(it.largura_cm), Number(it.altura_cm)]
+  if (!m && !(fa > 0 && fb > 0)) return `"${it.produto}" sem medida pra montar a caixa`
+  // Stack height in cm from the weight, paper at about 1 g/cm³.
+  const pilha = (maxP * 1000) / (Math.max(fa, 1) * Math.max(fb, 1))
+  const colunas = Math.max(1, Math.ceil(pilha / 20))
+  return m
+    ? { pesoKg: maxP, comprimento: Math.max(m.l, m.c), largura: Math.min(m.l, m.c), altura: Math.max(2, m.a), como: `site: faixa de ${q} un, ${maxP} kg, caixa do cadastro` }
+    : { pesoKg: maxP, comprimento: Math.max(fa, fb) + 2, largura: (Math.min(fa, fb) + 2) * colunas, altura: Math.max(2, pilha / colunas + 1), como: `site: faixa de ${q} un, ${maxP} kg, caixa pelo formato ${fa}x${fb}` }
+}
+
 function juntarPacotes(ps: Pacote[]): Pacote {
   // One box: the longest side and widest footprint of all, heights stacked.
   return {
@@ -3182,7 +3285,8 @@ async function cotarFrete(cepBruto: string, valorPedido: number, itens: ItemFret
   if (!lista.length) return 'Informe os itens do pedido (produto, quantidade e medida de cada peça) pra calcular o frete.'
   const pacotes: Pacote[] = []
   for (const it of lista) {
-    const p = estimarPacote(it)
+    const site = pacoteDoSite(it)
+    const p = site === 'm2' ? estimarPacote(it) : site
     if (typeof p === 'string') {
       console.log(`frete: ${p} — vai pra equipe`)
       return `Não dá pra calcular o frete automático deste pedido (${p}). ${FRETE_SEM_COTACAO}`
@@ -3450,14 +3554,14 @@ const AI_TOOLS: Anthropic.Messages.Tool[] = [
           items: {
             type: 'object',
             properties: {
-              produto: { type: 'string', description: 'Nome com material, ex.: "Cartão de visita couchê 300g", "Banner lona com bastão". Adesivo em folha: as folhas (30x45 e quantas folhas).' },
-              quantidade: { type: 'number' },
-              largura_cm: { type: 'number', description: 'De UMA peça.' },
-              altura_cm: { type: 'number', description: 'De UMA peça.' },
-              gramatura: { type: 'number', description: 'Do papel/material, se souber (ex.: 300).' },
-              folhas_por_peca: { type: 'number', description: 'Bloco: folhas de cada bloco (50). Revista: páginas ÷ 2. Senão omita.' },
+              produto: { type: 'string', description: 'Título exato da busca, ex.: "Cartão de visita Promocional".' },
+              formato: { type: 'string', description: 'Da versão escolhida, ex.: "9x5cm".' },
+              cores: { type: 'string', description: 'Da versão escolhida, ex.: "4x4".' },
+              quantidade: { type: 'number', description: 'A quantidade da faixa (ex.: 1000). Folha/cartela: o número de folhas.' },
+              largura_cm: { type: 'number', description: 'Só produto por m² (banner, faixa, lona): de UMA peça.' },
+              altura_cm: { type: 'number', description: 'Só produto por m²: de UMA peça.' },
             },
-            required: ['produto', 'quantidade', 'largura_cm', 'altura_cm'],
+            required: ['produto', 'quantidade'],
           },
         },
       },
@@ -10769,6 +10873,7 @@ app.get('/frete-check', async (c) => {
     largura_cm: Number(c.req.query('l')),
     altura_cm: Number(c.req.query('a')),
     gramatura: Number(c.req.query('g')) || undefined,
+    formato: c.req.query('formato') || undefined,
   }
   const familia = normalize(produto).split(' ').slice(0, 2).join(' ')
   const camposDoSite = CATALOG_ENTRIES.filter((e) => e.api && familia && normalize(e.heading).includes(familia))
@@ -10783,7 +10888,7 @@ app.get('/frete-check', async (c) => {
   return c.json({
     frenet: FRENET_TOKEN ? 'token ok' : 'FRENET_TOKEN faltando',
     origem: FRENET_CEP_ORIGEM,
-    pacote_estimado: estimarPacote(item),
+    pacote: (() => { const s = pacoteDoSite({ ...item, formato: c.req.query('formato') }); return s === 'm2' ? estimarPacote(item) : s })(),
     cotacao: cep ? (await cotarFrete(cep, Number(c.req.query('valor')) || 0, [item])).split('\n') : 'informe &cep=',
     campos_do_site: camposDoSite,
   })
