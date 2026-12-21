@@ -3891,6 +3891,44 @@ const PAUSA_HUMANO_MS =
   (Number.isFinite(pausaHorasEnv) && pausaHorasEnv >= 0 && env('PAUSA_HUMANO_HORAS') !== '' ? pausaHorasEnv : 2) *
   60 * 60 * 1000
 const pausaHumano = new Map<string, number>()
+// 21/12 (pedido do dono): com a equipe no chat, a Sophia fica quieta. O cliente
+// escreveu e ninguém da equipe respondeu em ~2 h (PAUSA_HUMANO_MS): ela avisa
+// o cliente, uma vez, que chamou o atendente de novo e continua esperando a
+// equipe. Só volta a responder sozinha quando o cliente escreve depois de ~2 h
+// sem conversa nenhuma — cada mensagem dele, ou da equipe, empurra a pausa.
+const esperaEquipe = new Map<string, ReturnType<typeof setTimeout>>()
+const avisoEsperaEm = new Map<string, number>()
+function esperarEquipeDepoisDoCliente(chatId: string, pushName?: string): void {
+  if (PAUSA_HUMANO_MS <= 0) return
+  pausaHumano.set(chatId, Math.max(pausaHumano.get(chatId) ?? 0, Date.now() + PAUSA_HUMANO_MS))
+  if (esperaEquipe.has(chatId)) return // já tem uma espera contando desde a 1ª mensagem sem resposta
+  const desde = Date.now()
+  const timer = setTimeout(() => {
+    esperaEquipe.delete(chatId)
+    void avisarClienteQueChamouDeNovo(chatId, desde, pushName)
+  }, PAUSA_HUMANO_MS)
+  timer.unref?.()
+  esperaEquipe.set(chatId, timer)
+}
+async function avisarClienteQueChamouDeNovo(chatId: string, desde: number, pushName?: string): Promise<void> {
+  const equipeRespondeu = log.some((e) => e.chatId === chatId && e.direction === 'out' && e.origem === 'eco' && e.timestamp >= desde)
+  if (equipeRespondeu || emSombra(chatId)) return
+  if (Date.now() - (avisoEsperaEm.get(chatId) ?? 0) < PAUSA_HUMANO_MS) return
+  avisoEsperaEm.set(chatId, Date.now())
+  const nome = nomeDoCliente(chatId)
+  const oi = nome ? `${nome}, ` : ''
+  const texto = !horarioDeAtendimento()
+    ? emRecesso()
+      ? `${oi}já chamei o atendente de novo. Estamos em férias coletivas e a equipe volta ${proximaAbertura()}; eles te respondem por aqui. 🙂`
+      : `${oi}já chamei o atendente de novo. A equipe atende de segunda a sexta, das 8h30 às 18h30, e volta ${proximaAbertura()}; eles te respondem por aqui. 🙂`
+    : `${oi}já chamei o atendente de novo, ele te responde por aqui. 🙂`
+  const r = await sendText(chatId, texto)
+  if (r.ok) console.log(`humano: ${chatId} sem resposta da equipe em ${Math.round(PAUSA_HUMANO_MS / 60000)} min — cliente avisado, Sophia segue esperando`)
+  else console.error('humano: aviso de espera falhou:', r.data)
+  if (!semResumo(chatId)) void avisarEquipe(chatId, pushName, `Cliente esperando resposta do atendente há ${Math.round(PAUSA_HUMANO_MS / 60000)} min`, 'atendimento')
+  // Segue esperando a equipe por mais um período.
+  pausaHumano.set(chatId, Date.now() + PAUSA_HUMANO_MS)
+}
 
 function sophiaPausada(chatId: string): boolean {
   const ate = pausaHumano.get(chatId)
@@ -4135,7 +4173,7 @@ function clienteContext(chatId: string): string | undefined {
   // 21/12: with the CEP the assistant quotes Correios at once (calcular_frete).
   const cepFicha = (info.ficha?.cep ?? '').replace(/\D/g, '')
   const comCep = FRENET_TOKEN && cepFicha.length === 8
-    ? `${cadastro} CEP de entrega da ficha: ${cepFicha.slice(0, 5)}-${cepFicha.slice(5)}${info.ficha?.cidade ? ` (${info.ficha.cidade})` : ''} — use no calcular_frete, a não ser que ele diga outro endereço.`
+    ? `${cadastro} CEP de entrega da ficha: ${cepFicha.slice(0, 5)}-${cepFicha.slice(5)}${info.ficha?.cidade ? ` (${info.ficha.cidade})` : ''} — use no calcular_frete quando ele escolher Correios, a não ser que diga outro endereço.`
     : cadastro
   if (info.totalConversas <= 1) return comCep
   const partes = [`Cliente já falou com a Quick Gráfica antes (${info.totalConversas}x ao todo).`, comCep]
@@ -9921,6 +9959,12 @@ function registrarEcos(phoneId: string, echoes: WaEcho[], pausar = true): void {
     if (pausar && !ecoAntigo && !emSombra(chatId) && PAUSA_HUMANO_MS > 0) {
       const primeira = !sophiaPausada(chatId)
       pausaHumano.set(chatId, Date.now() + PAUSA_HUMANO_MS)
+      // The team answered: the wait for them starts over from the customer's next message.
+      const espera = esperaEquipe.get(chatId)
+      if (espera) {
+        clearTimeout(espera)
+        esperaEquipe.delete(chatId)
+      }
       if (primeira) console.log(`humano: equipe respondeu pelo app em ${chatId} — Sophia pausada nesse chat`)
     }
   }
@@ -10143,6 +10187,7 @@ function parseMessages(payload: WaWebhookPayload): Promise<void>[] {
         // registrarEcos): the message is logged above, but Sophia stays quiet.
         if (sophiaPausada(chatId)) {
           console.log(`humano: ${chatId} em atendimento pela equipe — Sophia não respondeu`)
+          if (msg.type !== 'reaction') esperarEquipeDepoisDoCliente(chatId, pushName)
           continue
         }
 
