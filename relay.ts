@@ -110,6 +110,16 @@ function semResumo(chatId: string): boolean {
 // mensagem comum: não é cliente e não pode ser respondido, senão as duas Sophias
 // conversam entre si.
 const numerosProprios = new Set<string>()
+// 21/12 (pedido do dono): números que a Sophia nunca responde, em qualquer
+// número dela — ex.: o robô de atendimento de um fornecedor, que ficou
+// conversando com ela sem parar. A mensagem continua chegando no app da equipe.
+const NAO_RESPONDER = new Set(
+  env('WHATSAPP_NAO_RESPONDER')
+    .split(/[\s,;]+/)
+    .map((s) => s.replace(/\D/g, ''))
+    .filter(Boolean),
+)
+if (NAO_RESPONDER.size) console.log(`números: a Sophia não responde: ${[...NAO_RESPONDER].join(', ')}`)
 
 function numeroConhecido(phoneId: string | undefined): boolean {
   return !!phoneId && (phoneId === PHONE_NUMBER_ID || NUMEROS_SOMBRA.has(phoneId) || NUMEROS_ATIVOS.has(phoneId))
@@ -9570,6 +9580,10 @@ function parseMessages(payload: WaWebhookPayload): Promise<void>[] {
       for (const msg of value.messages) {
         if (EQUIPE_WHATSAPP && msg.from === EQUIPE_WHATSAPP) {
           void equipeEscreveu(numero).catch((err) => console.error('aviso-equipe: reenvio em texto:', err))
+          continue
+        }
+        if (NAO_RESPONDER.has(msg.from)) {
+          console.log(`webhook: mensagem de ${telefoneLegivel(msg.from)} no ${numero} — na lista de não responder, ignorada`)
           continue
         }
         // Outro número da própria Sophia (ex.: o resumo do 4442 chegando no
