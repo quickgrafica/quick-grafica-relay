@@ -3218,6 +3218,23 @@ function pacoteDoSite(it: ItemFrete): Pacote | string | 'm2' {
   }
   filtra('formato', it.formato)
   filtra('cores', it.cores)
+  // 21/12 teste: "Banner" sem formato pegou o peso do 40x60 pra dois 90x120.
+  // Vários tamanhos com o mesmo título: acha pela medida da peça, senão pede o
+  // formato em vez de usar o peso de outro tamanho.
+  const formatos = new Set(achados.map((e) => normalize(String(e.api?.formato ?? '')).replace(/\s+/g, '')))
+  if (formatos.size > 1) {
+    const [l, a] = [Number(it.largura_cm), Number(it.altura_cm)]
+    const pelaMedida = l > 0 && a > 0
+      ? achados.filter((e) => {
+          const m = String(e.api?.formato ?? '').match(/(\d+(?:[.,]\d+)?)\s*x\s*(\d+(?:[.,]\d+)?)/)
+          if (!m) return false
+          const [x, y] = [Number(m[1].replace(',', '.')), Number(m[2].replace(',', '.'))]
+          return (x === l && y === a) || (x === a && y === l)
+        })
+      : []
+    if (pelaMedida.length) achados = pelaMedida
+    else return `PEDIR_FORMATO: "${it.produto}" tem vários tamanhos (${[...new Set(achados.map((e) => e.api?.formato).filter(Boolean))].slice(0, 8).join(', ')})`
+  }
   const q = Math.max(1, Math.round(Number(it.quantidade) || 0))
   const p0 = achados[0].api!
   if (m2Config(p0)) return 'm2' // por m²: cada peça pela conta da embalagem
@@ -3303,6 +3320,9 @@ async function cotarFrete(cepBruto: string, valorPedido: number, itens: ItemFret
   for (const it of lista) {
     const site = pacoteDoSite(it)
     const p = site === 'm2' ? estimarPacote(it) : site
+    if (typeof p === 'string' && p.startsWith('PEDIR_FORMATO: ')) {
+      return `${p.slice(15)}. Chame calcular_frete de novo com o formato de cada item (ex.: formato "90x120cm").`
+    }
     if (typeof p === 'string') {
       console.log(`frete: ${p} — vai pra equipe`)
       return `Não dá pra calcular o frete automático deste pedido (${p}). ${FRETE_SEM_COTACAO}`
@@ -3571,7 +3591,7 @@ const AI_TOOLS: Anthropic.Messages.Tool[] = [
             type: 'object',
             properties: {
               produto: { type: 'string', description: 'Título exato da busca, ex.: "Cartão de visita Promocional".' },
-              formato: { type: 'string', description: 'Da versão escolhida, ex.: "9x5cm".' },
+              formato: { type: 'string', description: 'Da versão escolhida, sempre que tiver, ex.: "9x5cm", "90x120cm".' },
               cores: { type: 'string', description: 'Da versão escolhida, ex.: "4x4".' },
               quantidade: { type: 'number', description: 'A quantidade da faixa (ex.: 1000). Folha/cartela: o número de folhas.' },
               largura_cm: { type: 'number', description: 'Só produto por m² (banner, faixa, lona): de UMA peça.' },
