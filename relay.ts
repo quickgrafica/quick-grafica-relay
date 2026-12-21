@@ -3016,6 +3016,201 @@ function quoteDtfUv(larguraCm: number, alturaCm: number, quantidade: number): st
   ].join('\n')
 }
 
+// --- Frete pela Frenet (21/12, pedido do dono) ---
+// The site already quotes freight through Frenet; Sophia now does the same for
+// WhatsApp, with the customer's CEP. Only the quote: labels are still bought in
+// the Frenet panel (the order integration does not exist for Imprimastore).
+// The token lives only in the Railway variable FRENET_TOKEN. Without it the
+// tool is not offered and the old rule holds (the team quotes the freight).
+// API as the official SDK (github.com/FrenetGatewaydeFretes/frenet-php) calls
+// it: POST https://api.frenet.com.br/shipping/quote, header "token", weight in
+// kg and sizes in cm.
+const FRENET_TOKEN = env('FRENET_TOKEN')
+const FRENET_CEP_ORIGEM = (env('FRENET_CEP_ORIGEM') || '31070020').replace(/\D/g, '')
+const FRENET_URL = 'https://api.frenet.com.br/shipping/quote'
+const FRENET_CACHE_MS = 60 * 60 * 1000
+const freteCache = new Map<string, { at: number; texto: string }>()
+
+interface ItemFrete {
+  produto: string
+  quantidade: number
+  largura_cm: number
+  altura_cm: number
+  gramatura?: number
+  folhas_por_peca?: number
+}
+interface Pacote { pesoKg: number; comprimento: number; largura: number; altura: number; como: string }
+
+// The API's products carry no weight the relay knows how to read, so the
+// package is worked out from what Sophia already has: size, quantity and the
+// paper's or material's weight per m². Paper is a flat stack; lona, tecido and
+// vinil go rolled in a tube; rigid plates go flat. Anything else (caneca,
+// botton, roll-up, camiseta...) has no rule and goes to the team, so a freight
+// price is never made up.
+const ROLO_RE = /\b(lona|banner|backdrop|tecido|faixa|wind ?banner|adesivo (de )?vinil (m2|m²|metro)|adesivo m2|adesivo m²|adesivo por metro|perfurad|backlight|front ?light)\b/
+const RIGIDO_RE = /\b(pvc|acm|placa|ps\b|poliestireno|mdf|acrilico|acrílico|quadro|canvas|foam|polionda)\b/
+const PAPEL_RE = /\b(cart(a|ã)o|cartoes|cartões|panfleto|flyer|folder|adesivo|etiqueta|tag|cartaz|poster|pôster|revista|bloco|caderno|envelope|papel|convite|certificado|calendario|calendário|folha|imp(ressao|ressão)|cardapio|cardápio|marca ?pagina|lacre|tatuagem|seda|timbrado|receituario|receituário|comanda)\b/
+
+function gramaturaPadrao(t: string): number {
+  if (/cart(a|ã)o|cartoes|cartões|convite|tag|marca ?pagina/.test(t)) return 300
+  if (/adesivo|etiqueta|lacre/.test(t)) return 180
+  if (/seda/.test(t)) return 25
+  if (/cartaz|poster|pôster|certificado|calendario|calendário/.test(t)) return 150
+  return 115
+}
+
+function estimarPacote(it: ItemFrete): Pacote | string {
+  const t = normalize(it.produto ?? '')
+  const q = Math.max(1, Math.round(Number(it.quantidade) || 0))
+  const a = Number(it.largura_cm)
+  const b = Number(it.altura_cm)
+  if (!(a > 0 && b > 0)) return `sem a medida de "${it.produto}"`
+  const maior = Math.max(a, b)
+  const menor = Math.min(a, b)
+  const areaM2 = (a / 100) * (b / 100)
+  const gInformada = Number(it.gramatura) > 0 ? Number(it.gramatura) : Number((t.match(/(\d{2,3})\s*g\b/) ?? [])[1]) || 0
+  if (ROLO_RE.test(t)) {
+    const g = gInformada || (/tecido/.test(t) ? 200 : /adesivo|vinil|perfurad/.test(t) ? 250 : 380)
+    const total = areaM2 * q
+    const bastao = /bastao|bastão|madeira/.test(t) ? 0.25 * q : 0
+    const diam = total > 15 ? 20 : total > 5 ? 15 : 10
+    return {
+      pesoKg: total * g / 1000 * 1.1 + bastao + 0.3,
+      comprimento: menor + 10,
+      largura: diam,
+      altura: diam,
+      como: `rolo: ${total.toFixed(2)} m² x ${g} g/m²${bastao ? ' + bastão' : ''}, tubo de ${Math.round(menor + 10)} cm`,
+    }
+  }
+  if (RIGIDO_RE.test(t)) {
+    const mm = Number(((t.match(/(\d+(?:[.,]\d+)?)\s*mm/) ?? [])[1] ?? '').replace(',', '.')) || (/acm/.test(t) ? 3 : 2)
+    const densidade = /acm/.test(t) ? 1300 : /mdf/.test(t) ? 750 : /acrilico|acrílico/.test(t) ? 1200 : /polionda/.test(t) ? 200 : /foam/.test(t) ? 500 : 1400
+    return {
+      pesoKg: areaM2 * q * mm * densidade / 1000 * 1.1 + 0.3,
+      comprimento: maior + 4,
+      largura: menor + 4,
+      altura: Math.max(2, (q * mm) / 10 + 2),
+      como: `placa: ${q} x ${a}x${b} cm de ${mm} mm`,
+    }
+  }
+  if (PAPEL_RE.test(t)) {
+    const g = gInformada || gramaturaPadrao(t)
+    const folhas = q * Math.max(1, Number(it.folhas_por_peca) || 1)
+    // A stack taller than 20 cm goes as several stacks side by side, the way
+    // the box is actually packed (1000 cards of 300g are ~30 cm high).
+    const pilha = (folhas * g) / 10000
+    const colunas = Math.max(1, Math.ceil(pilha / 20))
+    return {
+      pesoKg: areaM2 * folhas * g / 1000 * 1.1 + 0.1,
+      comprimento: maior + 2,
+      largura: (menor + 2) * colunas,
+      altura: Math.max(2, pilha / colunas + 1),
+      como: `papel: ${folhas} folha(s) ${a}x${b} cm de ${g} g`,
+    }
+  }
+  return `sem regra de embalagem para "${it.produto}"`
+}
+
+function juntarPacotes(ps: Pacote[]): Pacote {
+  // One box: the longest side and widest footprint of all, heights stacked.
+  return {
+    pesoKg: ps.reduce((s, p) => s + p.pesoKg, 0),
+    comprimento: Math.max(16, ...ps.map((p) => p.comprimento)),
+    largura: Math.max(11, ...ps.map((p) => p.largura)),
+    altura: Math.max(2, ps.reduce((s, p) => s + p.altura, 0)),
+    como: ps.map((p) => p.como).join('; '),
+  }
+}
+
+const FRETE_SEM_COTACAO =
+  'Não invente frete nem prazo de envio: diga numa frase que a equipe calcula a entrega e confirma por aqui, chame chamar_equipe com quando="no_pedido" (motivo: "frete: <CEP> — <itens>") e siga o pedido.'
+
+async function cotarFrete(cepBruto: string, valorPedido: number, itens: ItemFrete[]): Promise<string> {
+  const cep = String(cepBruto ?? '').replace(/\D/g, '')
+  if (cep.length !== 8) return `CEP "${cepBruto}" inválido (precisa de 8 números). Peça o CEP de novo ao cliente.`
+  if (!FRENET_TOKEN) return `Cálculo de frete desligado. ${FRETE_SEM_COTACAO}`
+  const lista = Array.isArray(itens) ? itens.filter((i) => i && typeof i === 'object') : []
+  if (!lista.length) return 'Informe os itens do pedido (produto, quantidade e medida de cada peça) pra calcular o frete.'
+  const pacotes: Pacote[] = []
+  for (const it of lista) {
+    const p = estimarPacote(it)
+    if (typeof p === 'string') {
+      console.log(`frete: ${p} — vai pra equipe`)
+      return `Não dá pra calcular o frete automático deste pedido (${p}). ${FRETE_SEM_COTACAO}`
+    }
+    pacotes.push(p)
+  }
+  const pk = juntarPacotes(pacotes)
+  const valor = Number.isFinite(valorPedido) && valorPedido > 0 ? Math.round(valorPedido * 100) / 100 : 0
+  const corpo = {
+    SellerCEP: FRENET_CEP_ORIGEM,
+    RecipientCEP: cep,
+    ShipmentInvoiceValue: valor,
+    RecipientCountry: 'BR',
+    ShippingItemArray: [
+      {
+        SKU: 'pedido-whatsapp',
+        Category: 'Impressos',
+        isFragile: false,
+        Quantity: 1,
+        Weight: Math.round(Math.max(0.1, pk.pesoKg) * 1000) / 1000,
+        Length: Math.ceil(pk.comprimento),
+        Width: Math.ceil(pk.largura),
+        Height: Math.ceil(pk.altura),
+      },
+    ],
+  }
+  const chave = JSON.stringify(corpo)
+  const guardado = freteCache.get(chave)
+  if (guardado && Date.now() - guardado.at < FRENET_CACHE_MS) return guardado.texto
+  const cepFmt = `${cep.slice(0, 5)}-${cep.slice(5)}`
+  let data: { ShippingSevicesArray?: unknown; Message?: unknown } = {}
+  try {
+    const res = await fetch(FRENET_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json', token: FRENET_TOKEN },
+      body: chave,
+      signal: AbortSignal.timeout(15_000),
+    })
+    const bruto = await res.text()
+    if (!res.ok) {
+      console.error(`frete: Frenet HTTP ${res.status} (CEP ${cep.slice(0, 5)}xxx): ${bruto.slice(0, 200)}`)
+      return `A cotação de frete falhou agora. ${FRETE_SEM_COTACAO}`
+    }
+    data = JSON.parse(bruto) as typeof data
+  } catch (err) {
+    console.error(`frete: Frenet sem resposta (CEP ${cep.slice(0, 5)}xxx):`, err)
+    return `A cotação de frete falhou agora. ${FRETE_SEM_COTACAO}`
+  }
+  const servicos = (Array.isArray(data.ShippingSevicesArray) ? data.ShippingSevicesArray : []) as Record<string, unknown>[]
+  const ok = servicos
+    .map((s) => ({
+      nome: String(s.ServiceDescription ?? '').trim(),
+      transportadora: String(s.Carrier ?? '').trim(),
+      preco: toNumber(s.ShippingPrice),
+      dias: Math.round(toNumber(s.DeliveryTime)),
+      erro: s.Error === true || s.Error === 'true',
+    }))
+    .filter((s) => !s.erro && s.nome && Number.isFinite(s.preco) && s.preco > 0)
+    .sort((x, y) => x.preco - y.preco)
+    .slice(0, 4)
+  console.log(
+    `frete: CEP ${cep.slice(0, 5)}xxx, ${corpo.ShippingItemArray[0].Weight} kg ${corpo.ShippingItemArray[0].Length}x${corpo.ShippingItemArray[0].Width}x${corpo.ShippingItemArray[0].Height} cm (${pk.como}) → ${ok.length} opção(ões)${ok.length ? `: ${ok.map((s) => `${s.nome} ${brl(s.preco)} ${s.dias}d`).join(', ')}` : ` — ${JSON.stringify(data).slice(0, 200)}`}`,
+  )
+  if (!ok.length) return `A Frenet não trouxe nenhuma opção de envio pro CEP ${cepFmt}. ${FRETE_SEM_COTACAO}`
+  const texto = [
+    `FRETE CALCULADO (Frenet) pro CEP ${cepFmt} — use exatamente estes valores:`,
+    ...ok.map((s) => `- ${s.nome}${s.transportadora && !normalize(s.nome).includes(normalize(s.transportadora)) ? ` (${s.transportadora})` : ''}: ${brl(s.preco)}${s.dias > 0 ? `, ${s.dias} dia(s) útil(eis) de envio` : ''}`),
+    '- O prazo de envio começa depois da produção: some os dois quando falar de prazo.',
+    ok.length > 1
+      ? '- Pergunte qual ele prefere com mostrar_opcoes: título = nome do serviço; descrição = valor e dias de envio (ex.: "R$ 23,40 · 5 dias úteis"); valor = nome e preço (ex.: "PAC R$ 23,40").'
+      : '- Só tem essa opção: diga o valor e o prazo de envio numa frase.',
+    '- Escolhido o envio, o frete entra como linha da entrega no resumo e soma no total. Não explique como o frete é calculado.',
+  ].join('\n')
+  freteCache.set(chave, { at: Date.now(), texto })
+  return texto
+}
+
 const AI_TOOLS: Anthropic.Messages.Tool[] = [
   {
     name: 'buscar_catalogo',
@@ -3192,7 +3387,38 @@ const AI_TOOLS: Anthropic.Messages.Tool[] = [
       required: ['motivo', 'quando'],
     },
   },
+  {
+    name: 'calcular_frete',
+    description:
+      'Frete oficial pela Frenet (Correios e transportadoras) pro CEP do cliente: opções com valor e dias de envio. Use quando ele escolher Correios/envio ou perguntar o frete e você tiver o CEP; nunca estime frete de cabeça.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        cep: { type: 'string', description: 'CEP de entrega, 8 números.' },
+        valor_pedido: { type: 'number', description: 'Total dos itens, sem a entrega.' },
+        itens: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              produto: { type: 'string', description: 'Nome com material, ex.: "Cartão de visita couchê 300g", "Banner lona com bastão". Adesivo em folha: as folhas (30x45 e quantas folhas).' },
+              quantidade: { type: 'number' },
+              largura_cm: { type: 'number', description: 'De UMA peça.' },
+              altura_cm: { type: 'number', description: 'De UMA peça.' },
+              gramatura: { type: 'number', description: 'Do papel/material, se souber (ex.: 300).' },
+              folhas_por_peca: { type: 'number', description: 'Bloco: folhas de cada bloco (50). Revista: páginas ÷ 2. Senão omita.' },
+            },
+            required: ['produto', 'quantidade', 'largura_cm', 'altura_cm'],
+          },
+        },
+      },
+      required: ['cep', 'valor_pedido', 'itens'],
+    },
+  },
 ]
+// Without the token the freight tool is not offered at all, so the model keeps
+// the old rule (the team quotes the delivery) instead of promising a number.
+const AI_TOOLS_ATIVAS = FRENET_TOKEN ? AI_TOOLS : AI_TOOLS.filter((t) => t.name !== 'calcular_frete')
 
 // Built per request rather than once at startup: the catalog is reloaded from
 // the API every few hours and its category list changes with it. Frozen at
@@ -3717,8 +3943,13 @@ function clienteContext(chatId: string): string | undefined {
       ? `Cadastro do cliente: completo (nome, CPF/CNPJ, e-mail, endereço e CEP já registrados). Se ele perguntar, confirme que já tem; se quiser atualizar, o sistema manda a ficha.`
       : 'Cadastro do cliente: incompleto. Se ele perguntar, o sistema manda a ficha pra completar.'
     : 'Cadastro do cliente: não tem. Se ele perguntar, o sistema manda a ficha de cadastro (um formulário no próprio WhatsApp).'
-  if (info.totalConversas <= 1) return cadastro
-  const partes = [`Cliente já falou com a Quick Gráfica antes (${info.totalConversas}x ao todo).`, cadastro]
+  // 21/12: with the CEP the assistant quotes Correios at once (calcular_frete).
+  const cepFicha = (info.ficha?.cep ?? '').replace(/\D/g, '')
+  const comCep = FRENET_TOKEN && cepFicha.length === 8
+    ? `${cadastro} CEP de entrega da ficha: ${cepFicha.slice(0, 5)}-${cepFicha.slice(5)}${info.ficha?.cidade ? ` (${info.ficha.cidade})` : ''} — use no calcular_frete, a não ser que ele diga outro endereço.`
+    : cadastro
+  if (info.totalConversas <= 1) return comCep
+  const partes = [`Cliente já falou com a Quick Gráfica antes (${info.totalConversas}x ao todo).`, comCep]
   if (info.notas.length) {
     // On 17/11 an "Oi" after a week was answered with the old order ("pra
     // seguir com os 100 adesivos...") because these notes read like an open
@@ -5203,6 +5434,32 @@ async function talvezEnviarFicha(chatId: string, modoOuPedido: ModoFicha | boole
 }
 
 async function receberFicha(chatId: string, responseJson: string | undefined, replyTo?: string, pushName?: string): Promise<void> {
+  const esperavaPedido = pedidoEsperandoFicha.has(chatId)
+  await receberFichaInterno(chatId, responseJson, replyTo, pushName)
+  if (!esperavaPedido) await freteDepoisDaFicha(chatId, pushName)
+}
+
+// 21/12: the customer chose Correios, the form came back with the CEP and the
+// order is still open — Sophia quotes the freight now and goes on to the
+// summary, instead of leaving the delivery "sob consulta".
+async function freteDepoisDaFicha(chatId: string, pushName?: string): Promise<void> {
+  const correios = escolheuCorreios.get(chatId)
+  if (!FRENET_TOKEN || !correios || Date.now() - correios > NOVA_CONVERSA_GAP_MS) return
+  // Closed after choosing Correios: the freight already went to the team in
+  // the order alert, as before.
+  if ((recentlyClosed.get(chatId) ?? 0) > correios) return
+  const cep = (clientes[chatId]?.ficha?.cep ?? '').replace(/\D/g, '')
+  if (cep.length !== 8) return
+  escolheuCorreios.delete(chatId)
+  const cotado = freteCotado.get(chatId)
+  if (cotado && cotado.cep === cep && cotado.at > correios) return
+  const nota = `[sistema: o cliente preencheu a ficha; CEP de entrega ${cep.slice(0, 5)}-${cep.slice(5)}. Calcule o frete com calcular_frete e siga o pedido.]`
+  const seq = logMessage({ direction: 'in', chatId, text: '📦 Ficha recebida — calcular o frete', timestamp: Date.now() })
+  console.log(`frete: ficha com CEP depois de Correios — calculando (chatId=${chatId})`)
+  await handleWithAI(chatId, '', nota, seq, pushName)
+}
+
+async function receberFichaInterno(chatId: string, responseJson: string | undefined, replyTo?: string, pushName?: string): Promise<void> {
   let dados: Record<string, unknown> = {}
   try {
     dados = JSON.parse(responseJson ?? '{}') as Record<string, unknown>
@@ -6713,7 +6970,10 @@ async function sendAiOptions(
   // 13/12: the quantity list shows the price of each line, like the site
   // ("250 a 499un · R$ 2,50 cada"); the exact number is asked after the tap.
   const ehQuantidade = opcoes.filter((o) => /^\d[\d.]*\s*(a|-|até)\s*\d|^\d[\d.]*\s*(un\w*)?\s*(ou mais)?$|ou mais/i.test(o.titulo)).length >= Math.max(2, opcoes.length - 1)
-  if (!ehEntrega && !ehPrazo && !ehQuantidade) for (const o of opcoes) if (!descricaoUtil(o.descricao)) o.descricao = undefined
+  // 21/12: the freight options from calcular_frete keep "R$ 23,40 · 5 dias
+  // úteis" — the price and the days are the whole choice there.
+  const ehFrete = opcoes.length >= 2 && opcoes.every((o) => /R\$\s*\d/.test(o.descricao ?? '') && /dias?\b|dia\(s\)/i.test(o.descricao ?? ''))
+  if (!ehEntrega && !ehPrazo && !ehQuantidade && !ehFrete) for (const o of opcoes) if (!descricaoUtil(o.descricao)) o.descricao = undefined
 
   // 13/12 20h35: he asked for "botton 44mm" and got a carousel with 44 and
   // 58mm. When the model is already chosen, only its photo goes, then the
@@ -7166,7 +7426,7 @@ function textOf(content: Anthropic.Messages.ContentBlock[]): string {
 // Runs a tool the model asked for and returns the text that goes back to it as
 // the tool result. Only the tools that feed information back come through here —
 // `mostrar_opcoes` and `oferecer_fechamento` end the turn instead.
-function runAiTool(tu: Anthropic.Messages.ToolUseBlock, chatId: string, pushName?: string): string {
+async function runAiTool(tu: Anthropic.Messages.ToolUseBlock, chatId: string, pushName?: string): Promise<string> {
   // A throw in here would abort the whole turn and give the customer the
   // generic "technical problem" line. Returning the error as a tool result
   // instead lets the model recover inside the same conversation.
@@ -7303,6 +7563,12 @@ function runAiTool(tu: Anthropic.Messages.ToolUseBlock, chatId: string, pushName
     }
     if (tu.name === 'salvar_nota_cliente') {
       return salvarNotaCliente(chatId, typeof input.nota === 'string' ? input.nota : '')
+    }
+    if (tu.name === 'calcular_frete') {
+      const cep = typeof input.cep === 'string' || typeof input.cep === 'number' ? String(input.cep) : ''
+      const texto = await cotarFrete(cep, Number(input.valor_pedido), Array.isArray(input.itens) ? (input.itens as ItemFrete[]) : [])
+      if (texto.startsWith('FRETE CALCULADO')) freteCotado.set(chatId, { cep: cep.replace(/\D/g, ''), at: Date.now() })
+      return texto
     }
     // Unknown tool name: say so plainly rather than silently running a search
     // with an empty term, which returns noise the model then quotes.
@@ -8343,6 +8609,13 @@ async function negociarPix(chatId: string, userText: string, seq: number, replyT
   return true
 }
 
+// 21/12: Correios chosen in this conversation. When the form comes back with
+// the CEP, Sophia quotes the freight right away (calcular_frete).
+const escolheuCorreios = new Map<string, number>()
+// Last freight quoted per chat, so a form filled after Sophia already quoted
+// that same CEP does not quote it a second time.
+const freteCotado = new Map<string, { cep: string; at: number }>()
+
 // Motoboy/Uber or Correios chosen (button or a short typed answer).
 function escolheuEntrega(texto: string): boolean {
   // A tap on an older question arrives with a bracketed note in front.
@@ -8377,6 +8650,7 @@ async function handleWithAI(chatId: string, wamid: string, userText: string, seq
   } finally {
     respondendo.delete(chatId)
   }
+  if (escolheuEntrega(userText) && /correios|sedex/i.test(userText) && !/R\$/.test(userText)) escolheuCorreios.set(chatId, Date.now())
   if (escolheuEntrega(userText) && (await talvezEnviarFicha(chatId, 'entrega'))) {
     console.log(`ficha: enviada pela entrega escolhida (chatId=${chatId})`)
   }
@@ -9055,7 +9329,7 @@ async function handleWithAIInterno(
         max_tokens: 4096,
         output_config: { effort: AI_EFFORT },
         system,
-        tools: AI_TOOLS,
+        tools: AI_TOOLS_ATIVAS,
         ...(ultima ? { tool_choice: { type: 'none' as const } } : {}),
         messages: withCacheBreakpoint(messages),
       })
@@ -9285,7 +9559,7 @@ async function handleWithAIInterno(
       messages.push({ role: 'assistant', content: response.content })
       messages.push({
         role: 'user',
-        content: toolUses.map((tu) => {
+        content: await Promise.all(toolUses.map(async (tu) => {
           const chave = `${tu.name}:${JSON.stringify(tu.input ?? {})}`
           // Saving a note twice is harmless; everything else is a lookup whose
           // answer cannot change inside one turn.
@@ -9301,9 +9575,9 @@ async function handleWithAIInterno(
           return {
             type: 'tool_result' as const,
             tool_use_id: tu.id,
-            content: runAiTool(tu, chatId, pushName),
+            content: await runAiTool(tu, chatId, pushName),
           }
-        }),
+        })),
       })
       if (round === MAX_TOOL_ROUNDS - 2) {
         console.error(`ai: ${MAX_TOOL_ROUNDS - 1} rodadas de ferramenta sem resposta — a próxima sai só em texto (chatId=${chatId})`)
@@ -10434,6 +10708,38 @@ app.get('/produtos', (c) => {
 // because the calculator once failed in production with a message that said
 // only "não consegui ler a tabela", and diagnosing it from the outside meant
 // guessing at the API's shape. Now the answer is one request.
+// 21/12: checks the freight quote from outside, and shows whether the site's
+// products carry their own weight and size (fields the relay does not read
+// yet). ?produto=cartao de visita&q=1000&l=9&a=5&cep=30140000[&valor=120]
+app.get('/frete-check', async (c) => {
+  if (c.req.query('token') !== DASHBOARD_TOKEN) return c.json({ error: 'unauthorized' }, 401)
+  const produto = c.req.query('produto') ?? ''
+  const item: ItemFrete = {
+    produto,
+    quantidade: Number(c.req.query('q')) || 1,
+    largura_cm: Number(c.req.query('l')),
+    altura_cm: Number(c.req.query('a')),
+    gramatura: Number(c.req.query('g')) || undefined,
+  }
+  const familia = normalize(produto).split(' ').slice(0, 2).join(' ')
+  const camposDoSite = CATALOG_ENTRIES.filter((e) => e.api && familia && normalize(e.heading).includes(familia))
+    .slice(0, 5)
+    .map((e) => ({
+      titulo: e.heading,
+      campos: Object.fromEntries(
+        Object.entries(e.api as unknown as Record<string, unknown>).filter(([k]) => /peso|altura|largura|comprimento|profund|dimens|frete|embal/i.test(k)),
+      ),
+    }))
+  const cep = c.req.query('cep') ?? ''
+  return c.json({
+    frenet: FRENET_TOKEN ? 'token ok' : 'FRENET_TOKEN faltando',
+    origem: FRENET_CEP_ORIGEM,
+    pacote_estimado: estimarPacote(item),
+    cotacao: cep ? (await cotarFrete(cep, Number(c.req.query('valor')) || 0, [item])).split('\n') : 'informe &cep=',
+    campos_do_site: camposDoSite,
+  })
+})
+
 app.get('/folha-check', (c) => {
   if (c.req.query('token') !== DASHBOARD_TOKEN) return c.json({ error: 'unauthorized' }, 401)
 
