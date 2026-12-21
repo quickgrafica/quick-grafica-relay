@@ -1642,7 +1642,9 @@ function logPacotesDeExemplo(): void {
   const casos: ItemFrete[] = [
     { produto: 'Cartão de visita Promocional', formato: '9x5cm', quantidade: 1000 },
     { produto: 'Adesivo por Folha - A3', quantidade: 3 },
-    { produto: 'Banner Personalizado', quantidade: 2, largura_cm: 80, altura_cm: 120 },
+    { produto: 'Banner', formato: '40x60cm', quantidade: 2 },
+    { produto: 'Backdrop / Lona', quantidade: 1, largura_cm: 300, altura_cm: 200 },
+    { produto: 'Caneca de Porcelana Personalizada', quantidade: 10 },
   ]
   for (const c of casos) {
     try {
@@ -3219,10 +3221,24 @@ function pacoteDoSite(it: ItemFrete): Pacote | string | 'm2' {
   const q = Math.max(1, Math.round(Number(it.quantidade) || 0))
   const p0 = achados[0].api!
   if (m2Config(p0)) return 'm2' // por m²: cada peça pela conta da embalagem
+  // Peça avulsa com preço único (Banner 40x60: R$ 39,00 e 0,258 kg cada): o
+  // peso é de uma peça e soma pela quantidade; a caixa vem do formato.
+  const unica = asArray<Record<string, unknown>>((p0 as unknown as { preco?: unknown }).preco).filter((t) => t && typeof t === 'object' && Object.keys(t).length)
+  if (unica.length === 1 && unica[0].qtde == null && unica[0].de == null) {
+    const peso = toNumber(unica[0].peso)
+    if (!(peso > 0)) return `"${it.produto}" sem peso no cadastro`
+    const fmt = (String(p0.formato ?? '').match(/(\d+(?:[.,]\d+)?)\s*x\s*(\d+(?:[.,]\d+)?)/) ?? []).slice(1).map((x) => Number(x.replace(',', '.')))
+    const caixa = estimarPacote({ ...it, largura_cm: fmt[0] || it.largura_cm, altura_cm: fmt[1] || it.altura_cm })
+    if (typeof caixa === 'string') return caixa
+    return { ...caixa, pesoKg: peso * q, como: `site: ${q} peça(s) de ${peso} kg; ${caixa.como}` }
+  }
   const tiers = priceTiers(p0)
   if (!tiers.length) return `"${it.produto}" sem tabela de preço pra ler o peso`
   if (tiers[0].perUnit) {
-    // Por unidade: medidas de uma unidade, somadas.
+    // Por unidade: medidas de uma unidade, somadas. Só folha/cartela: o
+    // cadastro usa a mesma medida padrão de folha (25x35, 0,055 kg) também em
+    // caneca e outros, o que não serve — esses vão pra equipe.
+    if (!/folha|cartela|adesivo|dtf|metro linear|tatuagem/i.test(normalize(`${p0.titulo} ${p0.formato ?? ''}`))) return `"${it.produto}" sem peso próprio no cadastro`
     const ms = achados.map((e) => medidasDoSite(e.api!)).filter((m): m is MedidasSite => !!m)
     if (!ms.length) return `"${it.produto}" sem peso no cadastro`
     const m = ms.reduce((x, y) => (y.peso > x.peso ? y : x))
