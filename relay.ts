@@ -11357,6 +11357,9 @@ async function checarLigacaoMeta(): Promise<void> {
     for (const w of wabaPorNumero.values()) if (w) wabas.add(String(w))
     // Conta onde a ficha foi criada em 14/12 (vista nos registros).
     wabas.add('26191312660455761')
+    // 21/12: conta do WhatsApp do 0011 (+55 31 7555-0011), dada pelo dono.
+    // Aqui o QuickBot é inscrito nela, e as mensagens do 0011 passam a chegar.
+    wabas.add('1367369301631433')
     // Contas da empresa dona do app, quando o token tem acesso a ela.
     const empresa = String(dbg.data?.data?.profile_id ?? '') || '224832968297436'
     for (const ed of ['owned_whatsapp_business_accounts', 'client_whatsapp_business_accounts']) {
