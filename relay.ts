@@ -6168,6 +6168,20 @@ function textoSemFechar(): string {
 }
 function offersOrderButtons(chatId: string, pergunta?: string): Promise<{ ok: boolean; status: number; data: unknown }> {
   if (semPedidos()) {
+    // 21/12: o cliente disse "Não" ao "Quer ver o valor de mais algum produto?"
+    // e recebeu o mesmo aviso de novo, palavra por palavra. Se o aviso já foi
+    // nesta conversa há pouco, agora é só a despedida.
+    const jaAvisou = log.some(
+      (e) =>
+        e.chatId === chatId &&
+        e.direction === 'out' &&
+        Date.now() - e.timestamp < 60 * 60 * 1000 &&
+        e.text.includes('não estamos pegando pedidos novos agora'),
+    )
+    if (jaAvisou) {
+      console.log(`fechamento: sem pedidos (férias) — aviso já dado, só a despedida (chatId=${chatId})`)
+      return sendText(chatId, `Combinado! Quando a produção voltar, no dia ${voltaDosPedidos()}, é só me chamar aqui. Boas festas! 😊`)
+    }
     console.log(`fechamento: sem pedidos (férias) — no lugar dos botões, o aviso (chatId=${chatId})`)
     return sendText(chatId, textoSemFechar())
   }
