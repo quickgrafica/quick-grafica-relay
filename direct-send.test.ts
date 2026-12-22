@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { avisosJaPassados, codigoCorreios, linhaRastreio, sophiaAvisa, mesmoNumeroBR, perguntaDeSituacao, resumoSituacao, nomeEntrega, corpoDirectSend, textoAvisoPedido, telefoneBR, falhasDeEnvio, lerRestricao, bloqueioPorErro } from './direct-send.js'
+import { avisosJaPassados, grupoDoPedido, textoResumo, textoLembrete, diasUteis, codigoCorreios, linhaRastreio, sophiaAvisa, mesmoNumeroBR, perguntaDeSituacao, resumoSituacao, nomeEntrega, corpoDirectSend, textoAvisoPedido, telefoneBR, falhasDeEnvio, lerRestricao, bloqueioPorErro } from './direct-send.js'
 
 const AGORA = Date.UTC(2027, 0, 4, 12)
 const DIA = 86_400_000
@@ -129,4 +129,33 @@ test('linha de rastreio', () => {
   assert.equal(linhaRastreio('transporte', 'Motoboy', ''), '')
   assert.equal(linhaRastreio('finalizado', 'Correios - SEDEX', ''), '')
   assert.equal(linhaRastreio('andamento', 'Correios - SEDEX', 'AA123456785BR'), '')
+})
+test('grupo do pedido no resumo', () => {
+  assert.equal(grupoDoPedido(['5', '2'], 'andamento'), 'producao')
+  assert.equal(grupoDoPedido(['17', '2'], 'andamento'), 'producao')
+  assert.equal(grupoDoPedido(['9'], 'andamento'), 'producao')
+  assert.equal(grupoDoPedido(['17', '7'], 'andamento'), 'aprovacao')
+  assert.equal(grupoDoPedido(['5', '7'], 'pronto'), 'pronto')
+  assert.equal(grupoDoPedido(['11'], 'finalizado'), '')
+  assert.equal(grupoDoPedido(['0'], 'andamento'), '')
+})
+test('dias úteis: não conta fim de semana nem recesso', () => {
+  const util = (d: Date) => ![0, 6].includes(d.getUTCDay())
+  const t = (s: string) => Date.parse(s + 'T15:00:00Z')
+  assert.equal(diasUteis(t('2027-01-08'), t('2027-01-11'), util), 1) // sexta → segunda
+  assert.equal(diasUteis(t('2027-01-04'), t('2027-01-07'), util), 3)
+  assert.equal(diasUteis(t('2027-01-04'), t('2027-01-04'), util), 0)
+})
+test('resumo: estrutura fixa, corta lista longa e cabe no limite', () => {
+  const muitos = Array.from({ length: 150 }, (_, i) => String(14600 - i))
+  const x = textoResumo('04/01', { aprovacao: muitos, producao: ['14557'], pronto: [] })
+  assert.ok(x.length <= 1024)
+  assert.match(x, /\(150\): 14600, 14599,.* e mais 135/)
+  assert.match(x, /\(1\): 14557\n/)
+  assert.match(x, /\(0\): nenhum\n/)
+})
+test('lembrete de retirada', () => {
+  assert.match(textoLembrete('7192', 'ANA').texto, /^Oi, Ana! .*nº 7192/)
+  assert.equal(textoLembrete('7192', 'ANA').modelo, 'qg_lembrete_retirada')
+  assert.equal(textoLembrete('7192').modelo, undefined)
 })

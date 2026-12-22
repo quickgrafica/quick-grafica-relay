@@ -179,3 +179,38 @@ export function linhaRastreio(fase: string, frete: string, rastreio: string): st
   if (r) return `Rastreio: ${r}`
   return fase === 'transporte' && comTransportadora(frete) ? 'O link de rastreio chega no seu WhatsApp pela *Frenet by Skydropx*, que cuida do nosso envio.' : ''
 }
+
+// ── Resumo diário da equipe e lembrete de retirada (22/12) ──
+export type Grupo = 'aprovacao' | 'producao' | 'pronto'
+// Um item em produção já põe o pedido em produção; "aprovação" só quando nada
+// começou. 2 produção, 3 impressão, 9 aguardando envio, 17 aprovação.
+export function grupoDoPedido(codigos: string[], fase: string): Grupo | '' {
+  if (fase === 'pronto') return 'pronto'
+  if (fase !== 'andamento') return ''
+  if (codigos.some((c) => ['2', '3', '9'].includes(c))) return 'producao'
+  return codigos.includes('17') ? 'aprovacao' : ''
+}
+// Dias úteis que começaram depois de `desde`, até hoje.
+export function diasUteis(desde: number, agora: number, util: (d: Date) => boolean): number {
+  let n = 0
+  for (let t = desde + DIA_MS; t <= agora && n < 400; t += DIA_MS) if (util(new Date(t))) n++
+  return n
+}
+export function textoResumo(dia: string, g: Record<Grupo, string[]>): string {
+  const lista = (l: string[]) => `(${l.length}): ${l.length ? l.slice(0, 15).join(', ') + (l.length > 15 ? ` e mais ${l.length - 15}` : '') : 'nenhum'}`
+  return (
+    `Resumo dos pedidos da Quick Gráfica em ${dia}\n\n` +
+    `Aguardando aprovação há mais de 1 dia útil ${lista(g.aprovacao)}\n\n` +
+    `Em produção ou aguardando envio há 3 dias úteis ou mais ${lista(g.producao)}\n\n` +
+    `Prontos e não retirados há 3 dias úteis ou mais ${lista(g.pronto)}\n\n` +
+    'Aviso automático da Sophia.'
+  )
+}
+export function textoLembrete(pedido: string, nome?: string): { texto: string; modelo?: string } {
+  const p = (nome ?? '').trim().split(/\s+/)[0]
+  const n = p ? p[0].toUpperCase() + p.slice(1).toLowerCase() : ''
+  return {
+    texto: `Oi${n ? `, ${n}` : ''}! Seu pedido nº ${pedido} continua disponível para retirada na Quick Gráfica. Atendemos de segunda a sexta, das 8h30 às 18h30. Se já retirou, pode desconsiderar esta mensagem.`,
+    ...(n ? { modelo: 'qg_lembrete_retirada' } : {}),
+  }
+}

@@ -26,3 +26,7 @@ Aprovado pelo dono em 22/12/2026.
 - A Frenet avisa pelo WhatsApp dela os envios por transportadora; a Sophia avisa retirada e motoboy. Frete Grátis e Personalizado não geram aviso de envio.
 - Código dos Correios na mensagem: responde com o link `rastreio.frenet.com.br/COR/<código>`.
 - Pedido em transporte sem código no site: diz que o link chega pela Frenet by Skydropx.
+
+## Resumo diário e lembrete de retirada (22/12)
+- Dia útil, a partir das 8h30: um resumo no número da equipe com aprovação (mais de 1 dia útil), produção/envio e prontos sem retirada (3 dias úteis ou mais). `RESUMO_DIARIO=0` desliga.
+- Lembrete ao cliente: uma vez, 3 dias úteis depois de a Sophia ver o pedido ficar pronto. Segue o modo de `AVISOS_PEDIDO`.

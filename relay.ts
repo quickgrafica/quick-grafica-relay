@@ -4,7 +4,7 @@ import { serve } from '@hono/node-server'
 import { createHmac, createHash, timingSafeEqual } from 'node:crypto'
 import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from 'node:fs'
 import Anthropic from '@anthropic-ai/sdk'
-import { avisosJaPassados, bloqueioPorErro, codigoCorreios, linhaRastreio, linkCorreios, sophiaAvisa, corpoDirectSend, falhasDeEnvio, lerRestricao, mesmoNumeroBR, nomeEntrega, perguntaDeSituacao, resumoSituacao, telefoneBR, textoAvisoPedido, type TipoAviso } from './direct-send.js'
+import { avisosJaPassados, bloqueioPorErro, codigoCorreios, diasUteis, grupoDoPedido, textoLembrete, textoResumo, linhaRastreio, linkCorreios, sophiaAvisa, corpoDirectSend, falhasDeEnvio, lerRestricao, mesmoNumeroBR, nomeEntrega, perguntaDeSituacao, resumoSituacao, telefoneBR, textoAvisoPedido, type TipoAviso } from './direct-send.js'
 
 // Load .env — real env wins.
 try {
@@ -11837,7 +11837,7 @@ const SIT_CANCELADO = new Set(['7', '8', '13'])
 // em vez de tratar a correção como mudança de situação dos pedidos.
 const VERSAO_SITUACOES = 3
 
-interface PedidoSite { id: string; cliente: string; freteTipo: string; rastreio: string; codigos: string[] }
+interface PedidoSite { id: string; cliente: string; freteTipo: string; rastreio: string; codigos: string[]; data: number }
 type FasePedido = 'pronto' | 'transporte' | 'finalizado' | 'cancelado' | 'andamento'
 
 function nomeSituacao(cod: string): string {
@@ -11888,6 +11888,7 @@ function lerPedidoSite(r: unknown): PedidoSite | null {
     freteTipo: typeof o.frete_tipo === 'string' ? o.frete_tipo : '',
     rastreio: typeof o.frete_rastreio === 'string' ? o.frete_rastreio : '',
     codigos,
+    data: Date.parse(`${String(o.data ?? '').replace(' ', 'T')}-03:00`) || 0,
   }
 }
 // Os pedidos mais novos. A lista vem do mais antigo para o mais novo, e o
@@ -12114,16 +12115,16 @@ function conversaDoTelefone(bruto: string): { chatId: string; ultimaDele: number
   return tel && de ? { chatId: chatKey(tel, de), ultimaDele: 0 } : null
 }
 
-async function avisarPedido(p: PedidoSite, tipo: TipoAviso): Promise<boolean> {
-  const rotulo = `Pedido nº ${p.id} · ${tipo === 'pronto' ? 'pronto para retirada' : 'saiu para entrega'}`
-  if (!sophiaAvisa(tipo, p.freteTipo)) {
+async function avisarPedido(p: PedidoSite, tipo: TipoAviso | 'lembrete'): Promise<boolean> {
+  const rotulo = `Pedido nº ${p.id} · ${tipo === 'pronto' ? 'pronto para retirada' : tipo === 'lembrete' ? 'lembrete de retirada' : 'saiu para entrega'}`
+  if (tipo !== 'lembrete' && !sophiaAvisa(tipo, p.freteTipo)) {
     console.log(`pedidos: ${rotulo} — envio por ${p.freteTipo || '?'}, sem aviso da Sophia (a Frenet avisa)`)
     return false
   }
   const cliente = await clienteDoSite(p.cliente)
   const conversa = cliente?.telefone ? conversaDoTelefone(cliente.telefone) : null
   const nome = (conversa && nomeDoCliente(conversa.chatId)) || cliente?.nome
-  const { texto, modelo } = textoAvisoPedido(tipo, p.id, nome, p.freteTipo, p.rastreio)
+  const { texto, modelo } = tipo === 'lembrete' ? textoLembrete(p.id, nome) : textoAvisoPedido(tipo, p.id, nome, p.freteTipo, p.rastreio)
   if (AVISOS_PEDIDO !== 'ligado') {
     const de = [...NUMEROS_ATIVOS].find((n) => !NUMEROS_SEM_RESUMO.has(n))
     if (EQUIPE_WHATSAPP && de) await enviarDirectSend(chatKey(EQUIPE_WHATSAPP, de), texto, modelo, `teste · ${rotulo}`, false)
@@ -12231,6 +12232,7 @@ async function verificarPedidos(): Promise<void> {
   try {
     const lista = await pedidosRecentes()
     contarRastreios(lista)
+    anotarSituacoes(lista)
     // Ligar, trocar de modo ou voltar depois de um mês parado grava um novo
     // ponto de partida: o que mudou antes não vira um monte de avisos velhos.
     const primeiraVez =
@@ -12283,6 +12285,89 @@ async function verificarPedidos(): Promise<void> {
 function horaDeVerificarPedidos(agora = new Date()): boolean {
   const { minutos } = partesBrasilia(agora)
   return diaUtil(agora) && minutos >= 8 * 60 + 30 && minutos < 18 * 60 + 30
+}
+
+// ── Resumo diário da equipe e lembrete de retirada (22/12) ─────────────────
+// O site não diz desde quando o pedido está numa situação: a Sophia anota
+// quando viu mudar. Para o que já estava assim na primeira leitura, vale a data
+// do pedido (só no resumo; lembrete ao cliente, só do que ela viu ficar pronto).
+const RESUMO_FILE = `${DATA_DIR}/resumo-pedidos.json`
+const RESUMO_LIGADO = env('RESUMO_DIARIO') !== '0'
+let resumoPedidos: { dia?: string; previa?: boolean; pedidos: Record<string, { grupo: string; desde: number; visto: boolean; lembrado?: number }> } = { pedidos: {} }
+try {
+  const d = JSON.parse(readFileSync(RESUMO_FILE, 'utf8'))
+  if (d?.pedidos) resumoPedidos = d
+} catch (err) {
+  if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') console.error('resumo: estado ilegível, começando vazio:', err)
+}
+function salvarResumo(): boolean {
+  try {
+    writeFileSync(`${RESUMO_FILE}.tmp`, JSON.stringify(resumoPedidos))
+    renameSync(`${RESUMO_FILE}.tmp`, RESUMO_FILE)
+    return true
+  } catch (err) {
+    console.error('resumo: não salvei o estado:', err)
+    return false
+  }
+}
+function anotarSituacoes(lista: PedidoSite[]): void {
+  if (!lista.length) return
+  const antes = resumoPedidos.pedidos
+  const primeira = !Object.keys(antes).length
+  const agora: typeof antes = {}
+  for (const p of lista) {
+    const grupo = grupoDoPedido(p.codigos, fasePedido(p))
+    const a = antes[p.id]
+    agora[p.id] = a && a.grupo === grupo ? a : { grupo, desde: a || !primeira ? Date.now() : p.data || Date.now(), visto: !!a }
+  }
+  resumoPedidos.pedidos = agora
+  salvarResumo()
+}
+async function enviarResumo(): Promise<boolean> {
+  const de = [...NUMEROS_ATIVOS].find((n) => !NUMEROS_SEM_RESUMO.has(n))
+  if (!EQUIPE_WHATSAPP || !de) return false
+  const g: Record<'aprovacao' | 'producao' | 'pronto', string[]> = { aprovacao: [], producao: [], pronto: [] }
+  const agora = Date.now()
+  for (const [id, e] of Object.entries(resumoPedidos.pedidos).sort((x, y) => Number(y[0]) - Number(x[0]))) {
+    if (e.grupo !== 'aprovacao' && e.grupo !== 'producao' && e.grupo !== 'pronto') continue
+    const dias = diasUteis(e.desde, agora, diaUtil)
+    if (dias >= (e.grupo === 'aprovacao' ? 2 : 3)) g[e.grupo].push(id)
+  }
+  const [, mes, dd] = partesBrasilia().dia.split('-')
+  console.log(`resumo: ${g.aprovacao.length} aguardando aprovação, ${g.producao.length} em produção, ${g.pronto.length} prontos`)
+  return (await enviarDirectSend(chatKey(EQUIPE_WHATSAPP, de), textoResumo(`${dd}/${mes}`, g), 'qg_resumo_diario', 'resumo diário', false)).ok
+}
+async function lembrarRetiradas(lista: PedidoSite[]): Promise<void> {
+  if (!AVISOS_PEDIDO) return
+  for (const p of lista) {
+    const e = resumoPedidos.pedidos[p.id]
+    if (!e || e.grupo !== 'pronto' || !e.visto || e.lembrado || diasUteis(e.desde, Date.now(), diaUtil) < 3) continue
+    e.lembrado = Date.now()
+    if (!salvarResumo()) return
+    await avisarPedido(p, 'lembrete')
+  }
+}
+let resumindo = false
+async function rotinaDaManha(): Promise<void> {
+  const { dia, minutos } = partesBrasilia()
+  const hora = diaUtil(new Date()) && minutos >= 8 * 60 + 30 && minutos < 12 * 60 && resumoPedidos.dia !== dia
+  const previa = !resumoPedidos.previa
+  if (!RESUMO_LIGADO || resumindo || !raizApiSite() || (!hora && !previa)) return
+  resumindo = true
+  try {
+    const lista = await pedidosRecentes()
+    anotarSituacoes(lista)
+    // Marcado antes de enviar: um resumo por dia, mesmo se reiniciar no meio.
+    resumoPedidos.previa = true
+    if (hora) resumoPedidos.dia = dia
+    if (!salvarResumo()) return
+    await enviarResumo()
+    if (hora) await lembrarRetiradas(lista)
+  } catch (err) {
+    console.error('resumo: falhou:', (err as Error).message)
+  } finally {
+    resumindo = false
+  }
 }
 
 // ── "Meu pedido está pronto?" (22/12) ──────────────────────────────────────
@@ -12532,6 +12617,8 @@ serve({ fetch: app.fetch, port: PORT }, (info) => {
     if (salvarDirectSend())
       setTimeout(() => void testarAvisoDoPedido(pedidoTeste).then((t) => console.log(`pedidos: teste → ${t}`)).catch((err) => console.error('pedidos: teste:', err)), 50 * 1000)
   }
+  setTimeout(() => void rotinaDaManha(), 90 * 1000)
+  setInterval(() => void rotinaDaManha(), 10 * 60 * 1000)
   if (AVISOS_PEDIDO) {
     // No teste só a equipe recebe: confere a cada 5 min, a qualquer hora, até
     // no recesso. Para cliente, de hora em hora e só no horário comercial.
