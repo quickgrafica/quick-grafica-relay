@@ -1,0 +1,76 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { avisosJaPassados, corpoDirectSend, textoAvisoPedido, telefoneBR, falhasDeEnvio, lerRestricao, bloqueioPorErro } from './direct-send.js'
+
+const AGORA = Date.UTC(2027, 0, 4, 12)
+const DIA = 86_400_000
+
+test('corpo: categoria utility e nome do modelo', () => {
+  assert.deepEqual(corpoDirectSend('5531999990000', ' Oi ', 'qg_pedido_retirada'), {
+    messaging_product: 'whatsapp', recipient_type: 'individual', to: '5531999990000', type: 'text',
+    text: { body: 'Oi' }, category: 'utility', direct_send_config: { template_name: 'qg_pedido_retirada' },
+  })
+  assert.equal('direct_send_config' in corpoDirectSend('5531999990000', 'Oi'), false)
+})
+test('corpo: recusa vazio, mais de 1024 e nome inválido', () => {
+  assert.throws(() => corpoDirectSend('55', '  '))
+  assert.throws(() => corpoDirectSend('55', 'a'.repeat(1025)))
+  assert.throws(() => corpoDirectSend('55', 'oi', 'Nome-Errado'))
+})
+test('texto: completo usa o modelo com nome; incompleto não', () => {
+  const r = textoAvisoPedido('pronto', '7192', 'MARIA da Silva')
+  assert.match(r.texto, /^Oi, Maria! Seu pedido nº 7192 já está disponível para retirada/)
+  assert.equal(r.modelo, 'qg_pedido_retirada')
+  const semNome = textoAvisoPedido('pronto', '7192')
+  assert.match(semNome.texto, /^Oi! Seu pedido/)
+  assert.equal(semNome.modelo, undefined)
+  const e = textoAvisoPedido('transporte', '7178', 'Ana', 'Correios - PAC')
+  assert.match(e.texto, /saiu para entrega por Correios - PAC\./)
+  assert.equal(e.modelo, 'qg_pedido_entrega')
+  const semFrete = textoAvisoPedido('transporte', '7178', 'Ana', ' ')
+  assert.match(semFrete.texto, /saiu para entrega\. /)
+  assert.equal(semFrete.modelo, undefined)
+})
+test('telefone: formatos do cadastro', () => {
+  assert.equal(telefoneBR('(31) 99999-0000'), '5531999990000')
+  assert.equal(telefoneBR('031 99999-0000'), '5531999990000')
+  assert.equal(telefoneBR('5531999990000'), '5531999990000')
+  assert.equal(telefoneBR('553199990000'), '553199990000')
+  assert.equal(telefoneBR('55 99999-0000'), '5555999990000') // DDD 55 (RS), não o código do país
+  assert.equal(telefoneBR('(31) 3333-0000'), null) // fixo
+  assert.equal(telefoneBR('99999-0000'), null)
+})
+test('falhas: só status failed', () => {
+  assert.deepEqual(falhasDeEnvio({ statuses: [
+    { id: 'a', status: 'delivered' },
+    { id: 'b', status: 'failed', errors: [{ code: 135000, title: 'x' }] },
+    { id: 'c', status: 'failed' },
+  ] }), [{ wamid: 'b', codigo: 135000, motivo: 'x' }, { wamid: 'c', codigo: 0, motivo: 'sem detalhe' }])
+  assert.deepEqual(falhasDeEnvio({}), [])
+})
+test('restrição: com data, sem data, permanente, aviso e liberação', () => {
+  const v = (tipo: string, expiration?: unknown) => ({ event: 'ACCOUNT_RESTRICTION', violation_info: { violation_type: tipo },
+    ...(expiration !== undefined ? { restriction_info: [{ restriction_type: 'RESTRICTED_DIRECT_SEND_UTILITY_TEMPLATES', expiration }] } : {}) })
+  const p = 'DIRECT_SEND_UTILITY_CATEGORY_ABUSE_'
+  assert.equal(lerRestricao(v(p + 'RATE_LIMIT', (AGORA + DIA) / 1000), AGORA)?.ate, AGORA + DIA)
+  assert.equal(lerRestricao(v(p + 'STRIKE_1', 'nada'), AGORA)?.ate, AGORA + 7 * DIA)
+  assert.equal(lerRestricao(v(p + 'STRIKE_2', String(AGORA + 30 * DIA)), AGORA)?.ate, AGORA + 30 * DIA)
+  assert.equal(lerRestricao(v(p + 'OFFBOARD', 0), AGORA)?.ate, Number.MAX_SAFE_INTEGER)
+  assert.deepEqual(lerRestricao(v(p + 'WARN'), AGORA), { tipo: 'aviso', motivo: p + 'WARN' })
+  assert.equal(lerRestricao(v(p + 'UNBAN'), AGORA)?.tipo, 'liberado')
+  assert.equal(lerRestricao(v(p + 'RATE_LIMIT_RECOVERY'), AGORA)?.tipo, 'liberado')
+  assert.equal(lerRestricao({ event: 'VERIFIED_ACCOUNT' }, AGORA), null)
+})
+test('erro de envio: quais param a conta', () => {
+  assert.equal(bloqueioPorErro(139200, '', AGORA), AGORA + DIA)
+  assert.equal(bloqueioPorErro(131064, '', AGORA), AGORA + DIA)
+  assert.equal(bloqueioPorErro(100, "requires Direct Send, which isn't enabled for this account", AGORA), AGORA + DIA)
+  assert.equal(bloqueioPorErro(100, 'outro parâmetro', AGORA), undefined)
+  assert.equal(bloqueioPorErro(132015, '', AGORA), undefined)
+})
+test('ponto de partida: pedido em produção ainda será avisado', () => {
+  assert.deepEqual(avisosJaPassados('andamento'), {})
+  assert.deepEqual(avisosJaPassados('pronto'), { pronto: 1 })
+  assert.deepEqual(avisosJaPassados('transporte'), { pronto: 1, transporte: 1 })
+  assert.deepEqual(avisosJaPassados('finalizado'), { pronto: 1, transporte: 1 })
+})

@@ -1,0 +1,98 @@
+// Direct Send: mensagem de utilidade iniciada pela gráfica sem modelo criado à
+// mão (a Meta cria o modelo a partir do texto). Aqui ficam só as regras, sem
+// rede nem disco; o envio está em relay.ts.
+// https://developers.facebook.com/documentation/business-messaging/whatsapp/direct-send
+//
+// NUNCA usar para promoção, desconto ou pedido de avaliação: a Meta detecta,
+// limita a conta e pode tirar o Direct Send para sempre.
+
+const DIA_MS = 24 * 60 * 60 * 1000
+
+export function corpoDirectSend(to: string, texto: string, modelo?: string): Record<string, unknown> {
+  const body = texto.trim()
+  if (!body) throw new Error('texto vazio')
+  if (body.length > 1024) throw new Error('texto passa de 1024 caracteres')
+  if (modelo !== undefined && !/^[a-z0-9_]{1,512}$/.test(modelo)) throw new Error(`nome de modelo inválido: ${modelo}`)
+  return {
+    messaging_product: 'whatsapp',
+    recipient_type: 'individual',
+    to,
+    type: 'text',
+    text: { body },
+    category: 'utility',
+    ...(modelo ? { direct_send_config: { template_name: modelo } } : {}),
+  }
+}
+
+export type TipoAviso = 'pronto' | 'transporte'
+
+// Sem o nome ou sem a forma de entrega o texto tem outro formato: vai sem nome
+// de modelo, para um mesmo modelo nunca receber dois textos diferentes.
+export function textoAvisoPedido(tipo: TipoAviso, pedido: string, nome?: string, frete?: string): { texto: string; modelo?: string } {
+  const p = (nome ?? '').trim().split(/\s+/)[0]
+  const primeiro = p ? p[0].toUpperCase() + p.slice(1).toLowerCase() : ''
+  const oi = primeiro ? `Oi, ${primeiro}!` : 'Oi!'
+  if (tipo === 'pronto') {
+    return {
+      texto: `${oi} Seu pedido nº ${pedido} já está disponível para retirada na Quick Gráfica. Atendemos de segunda a sexta, das 8h30 às 18h30.`,
+      ...(primeiro ? { modelo: 'qg_pedido_retirada' } : {}),
+    }
+  }
+  const por = (frete ?? '').trim()
+  return {
+    texto: `${oi} Seu pedido nº ${pedido} da Quick Gráfica saiu para entrega${por ? ` por ${por}` : ''}. Qualquer dúvida, é só responder esta mensagem.`,
+    ...(primeiro && por ? { modelo: 'qg_pedido_entrega' } : {}),
+  }
+}
+
+// Telefone do cadastro do site → número do WhatsApp com 55. Fixo não recebe.
+export function telefoneBR(bruto: string): string | null {
+  let d = bruto.replace(/\D/g, '').replace(/^0+/, '')
+  if ((d.length === 12 || d.length === 13) && d.startsWith('55')) d = d.slice(2)
+  if (d.length === 11 && d[2] === '9') return `55${d}`
+  if (d.length === 10 && /[6-9]/.test(d[2])) return `55${d}`
+  return null
+}
+
+export interface FalhaEnvio { wamid: string; codigo: number; motivo: string }
+export function falhasDeEnvio(value: unknown): FalhaEnvio[] {
+  const st = (value as { statuses?: unknown } | null | undefined)?.statuses
+  if (!Array.isArray(st)) return []
+  return st
+    .filter((s) => s?.status === 'failed' && typeof s.id === 'string')
+    .map((s) => {
+      const e = Array.isArray(s.errors) ? s.errors[0] : undefined
+      return { wamid: s.id, codigo: Number(e?.code) || 0, motivo: String(e?.error_data?.details ?? e?.title ?? e?.message ?? 'sem detalhe') }
+    })
+}
+
+export type Restricao = { tipo: 'bloqueio'; ate: number; motivo: string } | { tipo: 'aviso' | 'liberado'; ate?: undefined; motivo: string }
+export function lerRestricao(value: unknown, agora: number): Restricao | null {
+  const v = value as { event?: string; violation_info?: { violation_type?: string }; restriction_info?: Array<{ expiration?: unknown }> } | null | undefined
+  const motivo = String(v?.violation_info?.violation_type ?? '')
+  if (v?.event !== 'ACCOUNT_RESTRICTION' || !motivo.startsWith('DIRECT_SEND')) return null
+  if (/UNBAN|RECOVERY/.test(motivo)) return { tipo: 'liberado', motivo }
+  if (/OFFBOARD/.test(motivo)) return { tipo: 'bloqueio', ate: Number.MAX_SAFE_INTEGER, motivo }
+  if (!/RATE_LIMIT|STRIKE/.test(motivo) && !v.restriction_info?.length) return { tipo: 'aviso', motivo }
+  const datas = (v.restriction_info ?? [])
+    .map((r) => Number(r?.expiration))
+    .map((n) => (n > 0 && n < 1e11 ? n * 1000 : n)) // segundos ou milissegundos
+    .filter((n) => Number.isFinite(n) && n > agora)
+  const padrao = agora + (/STRIKE_2/.test(motivo) ? 30 : /STRIKE/.test(motivo) ? 7 : 1) * DIA_MS
+  return { tipo: 'bloqueio', ate: datas.length ? Math.max(...datas) : padrao, motivo }
+}
+
+// Erros que valem para a conta inteira: para por um dia e tenta de novo depois
+// (a data exata, quando existe, chega pelo webhook account_update).
+export function bloqueioPorErro(codigo: number, detalhe: string, agora: number): number | undefined {
+  if (codigo === 139200 || codigo === 131064) return agora + DIA_MS
+  if (codigo === 100 && /requires Direct Send|Direct Send isn.t enabled/i.test(detalhe)) return agora + DIA_MS
+  return undefined
+}
+
+// Ao ligar os avisos: o que o pedido já passou não é avisado; o que ainda vem,
+// sim. (Marcar tudo deixava sem aviso quem estava em produção naquele dia.)
+export function avisosJaPassados(fase: string): Partial<Record<TipoAviso, number>> {
+  if (fase === 'andamento') return {}
+  return fase === 'pronto' ? { pronto: 1 } : { pronto: 1, transporte: 1 }
+}

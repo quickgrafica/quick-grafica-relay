@@ -4,6 +4,7 @@ import { serve } from '@hono/node-server'
 import { createHmac, createHash, timingSafeEqual } from 'node:crypto'
 import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from 'node:fs'
 import Anthropic from '@anthropic-ai/sdk'
+import { avisosJaPassados, bloqueioPorErro, corpoDirectSend, falhasDeEnvio, lerRestricao, telefoneBR, textoAvisoPedido, type TipoAviso } from './direct-send.js'
 
 // Load .env — real env wins.
 try {
@@ -5599,42 +5600,6 @@ function temperaturaDoCliente(chatId: string): string {
   return '❄️ Frio: mandou o cadastro sem orçamento na conversa'
 }
 
-// 14/12: avisos ao cliente quando o pedido muda no site. O usuário aprovou
-// criar só estes dois por enquanto (retirada e entrega); o de feedback fica
-// para depois. Criados como UTILITY na conta; nada vai para cliente enquanto
-// AVISOS_CLIENTE_ATIVOS = false.
-const MODELO_PEDIDO_RETIRADA: ModeloAviso = {
-  nome: 'pedido_pronto_retirada',
-  texto:
-    'Oi, {{1}}! Seu pedido nº {{2}} já está disponível para retirada na Quick Gráfica. ' +
-    'Atendemos de segunda a sexta, das 8h30 às 18h30.',
-  exemplo: ['Maria', '7192'],
-}
-const MODELO_PEDIDO_ENTREGA: ModeloAviso = {
-  nome: 'pedido_saiu_entrega',
-  texto:
-    'Oi, {{1}}! Seu pedido nº {{2}} da Quick Gráfica saiu para entrega por {{3}}. ' +
-    // A Meta recusa modelo que termina com variável (erro 2388299).
-    'Qualquer dúvida, é só responder esta mensagem.',
-  exemplo: ['Maria', '7178', 'Correios - PAC'],
-}
-
-// The account id usually arrives only with the first webhook (no env var),
-// so this runs from there too, once per account.
-const modelosPedidoGarantidos = new Set<string>()
-function garantirModelosPedido(waba: string): void {
-  // Order notices are on hold with the order lookup (14/12): no template is
-  // created or checked while it is off.
-  if (!CONSULTA_PEDIDOS_SITE) return
-  if (!waba || modelosPedidoGarantidos.has(waba)) return
-  modelosPedidoGarantidos.add(waba)
-  for (const def of [MODELO_PEDIDO_RETIRADA, MODELO_PEDIDO_ENTREGA]) {
-    void statusModeloAviso(waba, false, def).then((r) =>
-      console.log(`avisos-pedido: modelo "${def.nome}" — ${r.status}${r.motivo ? ` (${r.motivo})` : ''}`),
-    )
-  }
-}
-
 async function statusModeloAviso(waba: string, forcar = false, def: ModeloAviso = MODELO_AVISO_V1): Promise<{ status: string; motivo?: string }> {
   if (!waba) return { status: 'SEM_WABA', motivo: 'conta do WhatsApp (WABA) ainda desconhecida' }
   const chaveCache = def === MODELO_AVISO_V1 ? waba : `${waba}|${def.nome}`
@@ -10259,6 +10224,7 @@ function parseMessages(payload: WaWebhookPayload): Promise<void>[] {
         console.log(`handover: ${JSON.stringify(raw).slice(0, 400)}`)
         continue
       }
+      lerWebhookDirectSend(entry.id, change.field, raw)
       const phoneId = value?.metadata?.phone_number_id
       if (!value?.messages && !value?.message_echoes) {
         // Everything we don't act on is still described in the logs (field and
@@ -10300,7 +10266,6 @@ function parseMessages(payload: WaWebhookPayload): Promise<void>[] {
       if (entry.id) {
         wabaPorNumero.set(numero, entry.id)
         if (numero === PHONE_NUMBER_ID && entry.id !== WABA_ID) WABA_ID = entry.id
-        if (numero === PHONE_NUMBER_ID && CONSULTA_PEDIDOS_SITE) garantirModelosPedido(entry.id)
         // Creates the "Falar com equipe" template ahead of the first tap, so
         // Meta's approval is usually done by the time someone needs it.
         if (EQUIPE_WHATSAPP && !modeloStatus.has(entry.id)) void statusModeloAviso(entry.id)
@@ -11428,6 +11393,19 @@ app.get('/aviso-equipe', async (c) => {
   return c.json({ ativo: true, equipe: EQUIPE_WHATSAPP, modelo: EQUIPE_MODELO, modelos, teste })
 })
 
+// Situação do Direct Send: modo, bloqueios e últimos eventos. &teste=1 manda os
+// avisos de exemplo entre os números da própria gráfica (nunca a um cliente).
+app.get('/direct-send', async (c) => {
+  if (c.req.query('token') !== DASHBOARD_TOKEN) return c.json({ error: 'unauthorized' }, 401)
+  const teste = c.req.query('teste') === '1' ? await testarDirectSend() : undefined
+  return c.json({
+    avisosDePedido: AVISOS_PEDIDO || 'desligado',
+    bloqueios: directSend.bloqueios,
+    eventos: [...directSend.eventos].reverse(),
+    teste,
+  })
+})
+
 // Lets the dashboard reply to a customer as the business. Gated by the same
 // DASHBOARD_TOKEN as the rest of the dashboard (not RELAY_SECRET) — anyone who
 // can see the conversations can reply to them, and the two tokens stay
@@ -11782,9 +11760,8 @@ process.on('SIGINT', () => shutdown('SIGINT'))
 // do site, que NÃO segue a ordem da lista do painel. Conferidos pelo usuário
 // no painel, um pedido de exemplo por código (sonda de 14/12). Códigos fora
 // desta tabela aparecem como "situação N": a Sophia não responde a consulta
-// do cliente com eles (vai para a equipe). Os avisos vão só para o número da
-// equipe enquanto AVISOS_CLIENTE_ATIVOS = false. Nada de cliente vai para o
-// log: só número do pedido e código da situação.
+// do cliente com eles (vai para a equipe). Nada de cliente vai para o log: só
+// número do pedido e código da situação.
 const SITUACOES_PEDIDO: Record<string, string> = {
   '0': 'Aguardando confirmação do pagamento',
   '2': 'Em produção',
@@ -11798,7 +11775,11 @@ const SITUACOES_PEDIDO: Record<string, string> = {
   '11': 'Entregue',
   '13': 'Rejeitado',
 }
-const AVISOS_CLIENTE_ATIVOS = false
+// 22/12: avisos "pronto para retirada" e "saiu para entrega" por Direct Send.
+// AVISOS_PEDIDO no Railway: vazio = desligado; "teste" = o aviso vai só para o
+// número da equipe; "ligado" = vai para o cliente.
+const AVISOS_PEDIDO = ((v) => (v === 'teste' || v === 'ligado' ? v : ''))(env('AVISOS_PEDIDO').toLowerCase())
+if (env('AVISOS_PEDIDO') && !AVISOS_PEDIDO) console.error('AVISOS_PEDIDO inválido (use "teste" ou "ligado") — avisos desligados')
 // 14/12: consulta de pedidos no site em espera, a pedido do dono. Com false,
 // "Acompanhar pedido" volta a passar o número para a equipe e a checagem
 // de hora em hora não roda.
@@ -11898,6 +11879,9 @@ async function pedidosRecentes(qtd = 50): Promise<PedidoSite[]> {
 // and the one that answers is kept. Only field names are logged.
 let caminhoClientes: string | null | undefined
 async function telefoneDoCliente(clienteId: string): Promise<string | null> {
+  return (await clienteDoSite(clienteId))?.telefone ?? null
+}
+async function clienteDoSite(clienteId: string): Promise<{ telefone: string | null; nome?: string } | null> {
   if (!clienteId || caminhoClientes === null) return null
   const tentativas = caminhoClientes ? [caminhoClientes] : ['/clientes/{id}', '/clientes?id={id}', '/cliente/{id}']
   for (const modelo of tentativas) {
@@ -11912,13 +11896,16 @@ async function telefoneDoCliente(clienteId: string): Promise<string | null> {
       const o = reg as Record<string, unknown>
       if (caminhoClientes === undefined) console.log(`clientes-api: ${modelo} → HTTP 200, campos: ${Object.keys(o).join(',').slice(0, 500)}`)
       caminhoClientes = modelo
+      // Cadastro de empresa: "Oi, Comercial!" não é nome de gente.
+      const empresa = Object.entries(o).some(([k, v]) => /cnpj/i.test(k) && String(v ?? '').replace(/\D/g, '').length === 14)
+      const nome = !empresa && typeof o.nome === 'string' ? primeiroNome(o.nome) || undefined : undefined
       const chaves = Object.keys(o).filter((k) => /cel|whats|fone|telefone|tel\b|phone/i.test(k))
       chaves.sort((x, y) => Number(/cel|whats/i.test(y)) - Number(/cel|whats/i.test(x)))
       for (const k of chaves) {
         const dig = String(o[k] ?? '').replace(/\D/g, '')
-        if (dig.length >= 10) return dig
+        if (dig.length >= 10) return { telefone: dig, nome }
       }
-      return null
+      return { telefone: null, nome }
     } catch (err) {
       console.log(`clientes-api: ${modelo} → falhou: ${(err as Error).message}`)
     }
@@ -11932,35 +11919,204 @@ function mesmoTelefone(a: string, b: string): boolean {
   return x.length === 8 && x === y
 }
 
-// Team alert for the test phase, through the approved report template.
-async function avisoTesteEquipe(titulo: string, pedido: string, detalhe: string, link = '-'): Promise<void> {
-  if (!EQUIPE_WHATSAPP) return
-  const waba = WABA_ID
-  const destino = chatKey(EQUIPE_WHATSAPP, PHONE_NUMBER_ID)
-  const v2 = waba ? await statusModeloAviso(waba, false, MODELO_AVISO_V2) : { status: 'sem-waba' }
-  if (v2.status === 'APPROVED') {
-    const r = await waApi('/messages', {
-      messaging_product: 'whatsapp',
-      to: destino,
-      type: 'template',
-      template: {
-        name: MODELO_AVISO_V2.nome,
-        language: { code: 'pt_BR' },
-        components: [{ type: 'body', parameters: [titulo, '-', '-', pedido, '-', detalhe, link].map(paramModelo).map((text) => ({ type: 'text', text })) }],
-      },
-    })
-    if (r.ok) return
-    console.error('pedidos: aviso de teste recusado:', JSON.stringify(r.data).slice(0, 300))
+// ── Direct Send (22/12) ────────────────────────────────────────────────────
+// Regras em direct-send.ts. Só avisos de pedido: promoção nunca sai por aqui.
+const GRAPH_DIRECT_SEND = 'https://graph.facebook.com/v26.0'
+const DIRECT_SEND_FILE = `${DATA_DIR}/direct-send.json`
+interface EstadoDirectSend {
+  // Por conta do WhatsApp (WABA): até quando não enviar.
+  bloqueios: Record<string, { ate: number; motivo: string }>
+  // Mensagens enviadas, para saber de qual pedido é a falha que chega depois.
+  enviados: Record<string, { rotulo: string; at: number; avisar: boolean }>
+  eventos: Array<{ at: string; texto: string }>
+  testado?: number
+}
+let directSend: EstadoDirectSend = { bloqueios: {}, enviados: {}, eventos: [] }
+try {
+  directSend = { ...directSend, ...(JSON.parse(readFileSync(DIRECT_SEND_FILE, 'utf8')) as Partial<EstadoDirectSend>) }
+} catch (err) {
+  if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') console.error('direct-send: estado ilegível, começando vazio:', err)
+}
+function salvarDirectSend(): boolean {
+  try {
+    const ids = Object.keys(directSend.enviados).sort((a, b) => directSend.enviados[b].at - directSend.enviados[a].at)
+    for (const id of ids.slice(300)) delete directSend.enviados[id]
+    directSend.eventos = directSend.eventos.slice(-50)
+    writeFileSync(`${DIRECT_SEND_FILE}.tmp`, JSON.stringify(directSend))
+    renameSync(`${DIRECT_SEND_FILE}.tmp`, DIRECT_SEND_FILE)
+    return true
+  } catch (err) {
+    console.error('direct-send: não salvei o estado:', err)
+    return false
   }
-  const r = await sendText(destino, `🧪 *${titulo}*\n\n🧾 ${pedido}\n📌 ${detalhe}`)
-  if (!r.ok) console.error('pedidos: aviso de teste não entregue à equipe')
+}
+function eventoDirectSend(texto: string, erro = false): void {
+  const limpo = texto.slice(0, 400)
+  ;(erro ? console.error : console.log)(`direct-send: ${limpo}`)
+  directSend.eventos.push({ at: new Date().toISOString(), texto: limpo })
+  salvarDirectSend()
+}
+
+async function enviarDirectSend(destino: string, texto: string, modelo: string | undefined, rotulo: string, avisar: boolean): Promise<{ ok: boolean; motivo?: string }> {
+  const { phoneId } = splitChat(destino)
+  const waba = wabaPorNumero.get(phoneId) ?? (phoneId === PHONE_NUMBER_ID ? WABA_ID : '')
+  const bloqueio = waba ? directSend.bloqueios[waba] : undefined
+  if (bloqueio && Date.now() < bloqueio.ate) {
+    eventoDirectSend(`${rotulo}: não enviado, conta ${waba} parada (${bloqueio.motivo})`, true)
+    return { ok: false, motivo: 'envio parado por restrição da Meta' }
+  }
+  const r = await waApi('/messages', corpoDirectSend(destino, texto, modelo), GRAPH_DIRECT_SEND)
+  if (r.ok) {
+    const wamid = (r.data as { messages?: Array<{ id: string }> }).messages?.[0]?.id
+    if (wamid) directSend.enviados[wamid] = { rotulo, at: Date.now(), avisar }
+    eventoDirectSend(`${rotulo}: aceito pela Meta (número ${phoneId}${modelo ? `, modelo ${modelo}` : ''})`)
+    return { ok: true }
+  }
+  const e = (r.data as { error?: { code?: number; message?: string; error_data?: { details?: string } } })?.error
+  const detalhe = String(e?.error_data?.details ?? e?.message ?? `HTTP ${r.status}`)
+  const ate = bloqueioPorErro(Number(e?.code) || 0, detalhe, Date.now())
+  if (ate && waba) directSend.bloqueios[waba] = { ate, motivo: detalhe.slice(0, 200) }
+  eventoDirectSend(`${rotulo}: recusado (número ${phoneId}, erro ${e?.code ?? r.status}): ${mascararDados(detalhe)}`, true)
+  return { ok: false, motivo: detalhe }
+}
+
+// A Meta aceita o envio e só depois conta que falhou, ou que restringiu a
+// conta: tudo isso chega pelo webhook.
+function lerWebhookDirectSend(waba: string | undefined, campo: string | undefined, value: unknown): void {
+  for (const f of falhasDeEnvio(value)) {
+    const env = directSend.enviados[f.wamid]
+    if (!env) {
+      console.error(`envio: a Meta não entregou uma mensagem (erro ${f.codigo}): ${mascararDados(f.motivo).slice(0, 200)}`)
+      continue
+    }
+    delete directSend.enviados[f.wamid]
+    const ate = bloqueioPorErro(f.codigo, f.motivo, Date.now())
+    if (ate && waba) directSend.bloqueios[waba] = { ate, motivo: f.motivo.slice(0, 200) }
+    eventoDirectSend(`${env.rotulo}: NÃO entregue (erro ${f.codigo}): ${mascararDados(f.motivo)}`, true)
+    if (env.avisar) void avisoPedidoEquipe('Aviso de pedido não entregue ⚠️', env.rotulo, 'O WhatsApp não entregou o aviso ao cliente. Vale chamar por outro meio.')
+  }
+  if (campo === 'account_update') {
+    const r = lerRestricao(value, Date.now())
+    if (!r || !waba) return
+    if (r.tipo === 'bloqueio') directSend.bloqueios[waba] = { ate: r.ate, motivo: r.motivo }
+    else if (r.tipo === 'liberado') delete directSend.bloqueios[waba]
+    eventoDirectSend(`conta ${waba}: ${r.tipo} da Meta (${r.motivo})`, r.tipo !== 'liberado')
+  } else if (campo === 'template_correct_category_detection') {
+    const v = value as { message_template_name?: string; correct_category?: string } | undefined
+    eventoDirectSend(`a Meta classificou o modelo ${v?.message_template_name ?? '?'} como ${v?.correct_category ?? '?'} — revisar o texto`, true)
+  }
+}
+
+// Recado à equipe sobre um aviso de pedido, pelo modelo de aviso já aprovado.
+async function avisoPedidoEquipe(titulo: string, pedido: string, detalhe: string): Promise<void> {
+  if (!EQUIPE_WHATSAPP) return
+  // De um número que não seja o da própria equipe: ninguém manda para si mesmo.
+  const de = [...NUMEROS_ATIVOS].find((n) => !NUMEROS_SEM_RESUMO.has(n)) ?? PHONE_NUMBER_ID
+  const destino = chatKey(EQUIPE_WHATSAPP, de)
+  if (await avisoEmTexto(de, destino, `*${titulo}*\n\n🧾 ${pedido}\n📌 ${detalhe}`)) return
+  const waba = wabaPorNumero.get(de) || WABA_ID
+  const v2 = waba ? await statusModeloAviso(waba, false, MODELO_AVISO_V2) : { status: 'sem-waba' }
+  if (v2.status !== 'APPROVED') {
+    console.error(`pedidos: recado à equipe não enviado — modelo ${v2.status}`)
+    return
+  }
+  const r = await waApi('/messages', {
+    messaging_product: 'whatsapp',
+    to: destino,
+    type: 'template',
+    template: {
+      name: MODELO_AVISO_V2.nome,
+      language: { code: 'pt_BR' },
+      components: [{ type: 'body', parameters: [titulo, '-', '-', pedido, '-', detalhe, '-'].map(paramModelo).map((text) => ({ type: 'text', text })) }],
+    },
+  })
+  if (!r.ok) console.error('pedidos: recado à equipe recusado:', JSON.stringify(r.data).slice(0, 300))
+}
+
+// Conversa do cliente (o número da gráfica com quem ele falou por último), ou
+// uma nova a partir do número oficial.
+function conversaDoTelefone(bruto: string): { chatId: string; ultimaDele: number } | null {
+  const tel = telefoneBR(bruto)
+  const ddd = tel?.slice(2, 4)
+  for (let i = log.length - 1; i >= 0; i--) {
+    const e = log[i]
+    if (e.direction !== 'in') continue
+    const { to, phoneId } = splitChat(e.chatId)
+    if (!NUMEROS_ATIVOS.has(phoneId) || !mesmoTelefone(to, bruto) || (ddd && to.slice(2, 4) !== ddd)) continue
+    return { chatId: e.chatId, ultimaDele: e.timestamp }
+  }
+  const de = [...NUMEROS_ATIVOS].find((n) => NUMEROS_SEM_RESUMO.has(n)) ?? [...NUMEROS_ATIVOS][0]
+  return tel && de ? { chatId: chatKey(tel, de), ultimaDele: 0 } : null
+}
+
+async function avisarPedido(p: PedidoSite, tipo: TipoAviso): Promise<void> {
+  const rotulo = `Pedido nº ${p.id} · ${tipo === 'pronto' ? 'pronto para retirada' : 'saiu para entrega'}`
+  const cliente = await clienteDoSite(p.cliente)
+  const conversa = cliente?.telefone ? conversaDoTelefone(cliente.telefone) : null
+  const nome = (conversa && nomeDoCliente(conversa.chatId)) || cliente?.nome
+  const { texto, modelo } = textoAvisoPedido(tipo, p.id, nome, p.freteTipo)
+  if (AVISOS_PEDIDO !== 'ligado') {
+    const de = [...NUMEROS_ATIVOS].find((n) => !NUMEROS_SEM_RESUMO.has(n))
+    if (EQUIPE_WHATSAPP && de) await enviarDirectSend(chatKey(EQUIPE_WHATSAPP, de), texto, modelo, `teste · ${rotulo}`, false)
+    console.log(`pedidos: ${rotulo} — teste, telefone ${conversa ? 'achado' : 'não achado'}`)
+    return
+  }
+  if (!conversa) {
+    eventoDirectSend(`${rotulo}: sem celular no cadastro do site`, true)
+    await avisoPedidoEquipe('Aviso de pedido não enviado ⚠️', rotulo, 'O cadastro do site não tem um celular válido. Vale avisar o cliente.')
+    return
+  }
+  const { chatId } = conversa
+  const { to } = splitChat(chatId)
+  if (NAO_RESPONDER.has(to) || numerosProprios.has(to)) return
+  // Dentro das 24 h o texto comum chega sem custo e sem modelo.
+  if (Date.now() - conversa.ultimaDele < JANELA_LIVRE_MS) {
+    const t = await sendText(chatId, texto)
+    if (t.ok) console.log(`pedidos: ${rotulo} — cliente avisado por texto comum`)
+    // Queda de rede: pode ter chegado. Não manda de novo por outro caminho.
+    else if (t.status === 503) eventoDirectSend(`${rotulo}: sem resposta da Meta, não sei se chegou`, true)
+    if (t.ok || t.status === 503) return
+  }
+  const r = await enviarDirectSend(chatId, texto, modelo, rotulo, true)
+  if (r.ok) logMessage({ direction: 'out', chatId, text: texto, timestamp: Date.now() })
+  else await avisoPedidoEquipe('Aviso de pedido não enviado ⚠️', rotulo, 'O WhatsApp recusou o aviso. Vale avisar o cliente.')
+}
+
+// Exemplo de cada conta para OUTRO número da própria gráfica. A Sophia ignora
+// mensagens dos próprios números, então nada responde. Nunca vai a cliente.
+async function testarDirectSend(): Promise<Record<string, string>> {
+  const saida: Record<string, string> = {}
+  const telefones = new Map<string, string>()
+  for (const id of NUMEROS_ATIVOS) {
+    const r = await graphGet(`${id}?fields=display_phone_number`)
+    const tel = String(r.data?.display_phone_number ?? '').replace(/\D/g, '')
+    if (tel) telefones.set(id, tel)
+  }
+  for (const de of telefones.keys()) {
+    const para = [...telefones].find(([id]) => id !== de)?.[1]
+    if (!para) {
+      saida[de] = 'sem outro número da gráfica para receber'
+      continue
+    }
+    const { texto, modelo } = textoAvisoPedido('pronto', '0000', 'Teste')
+    const r = await enviarDirectSend(chatKey(para, de), texto, modelo, `teste do número ${telefoneLegivel(telefones.get(de)!)}`, false)
+    saida[de] = r.ok ? 'aceito pela Meta — confira se chegou' : `recusado: ${r.motivo}`
+  }
+  return saida
+}
+async function testarDirectSendUmaVez(): Promise<void> {
+  if (directSend.testado || NUMEROS_ATIVOS.size < 2) return
+  directSend.testado = Date.now()
+  // Sem conseguir gravar que já testou, cada reinício mandaria de novo.
+  if (!salvarDirectSend()) return
+  await testarDirectSend()
 }
 
 // What was already seen and sent, so each notice goes once and a restart
 // doesn't send them again.
-interface EstadoPedido { fase: FasePedido; avisos: Partial<Record<'pronto' | 'transporte' | 'feedback', number>> }
+interface EstadoPedido { fase: FasePedido; avisos: Partial<Record<TipoAviso, number>> }
 const AVISOS_PEDIDOS_FILE = `${DATA_DIR}/avisos-pedidos.json`
-let avisosPedidos: { base?: number; versao?: number; pedidos: Record<string, EstadoPedido> } = { pedidos: {} }
+let avisosPedidos: { base?: number; versao?: number; modo?: string; ultima?: number; menor?: number; pedidos: Record<string, EstadoPedido> } = { pedidos: {} }
 try {
   avisosPedidos = JSON.parse(readFileSync(AVISOS_PEDIDOS_FILE, 'utf8'))
   if (!avisosPedidos.pedidos) avisosPedidos.pedidos = {}
@@ -11980,48 +12136,52 @@ function salvarAvisosPedidos(): void {
 
 let verificandoPedidos = false
 async function verificarPedidos(): Promise<void> {
-  if (verificandoPedidos || !raizApiSite()) return
+  if (!AVISOS_PEDIDO || verificandoPedidos || !raizApiSite()) return
   verificandoPedidos = true
   try {
     const lista = await pedidosRecentes(50)
-    const primeiraVez = !avisosPedidos.base || avisosPedidos.versao !== VERSAO_SITUACOES
+    // Ligar, trocar de modo ou voltar depois de um mês parado grava um novo
+    // ponto de partida: o que mudou antes não vira um monte de avisos velhos.
+    const primeiraVez =
+      !avisosPedidos.base ||
+      avisosPedidos.versao !== VERSAO_SITUACOES ||
+      avisosPedidos.modo !== AVISOS_PEDIDO ||
+      Date.now() - (avisosPedidos.ultima ?? 0) > 30 * 24 * 60 * 60 * 1000
+    avisosPedidos.ultima = Date.now()
     if (primeiraVez) {
       for (const p of lista) {
         const fase = fasePedido(p)
-        // Already finished or already notified-worthy before we started: no
-        // notice and no feedback for those, only for what changes from now on.
-        avisosPedidos.pedidos[p.id] = { fase, avisos: { pronto: 1, transporte: 1, feedback: 1 } }
+        avisosPedidos.pedidos[p.id] = { fase, avisos: avisosJaPassados(fase) }
       }
       avisosPedidos.base = Date.now()
       avisosPedidos.versao = VERSAO_SITUACOES
+      avisosPedidos.modo = AVISOS_PEDIDO
+      avisosPedidos.menor = Math.max(0, ...lista.map((p) => Number(p.id) || 0))
       salvarAvisosPedidos()
       const resumo = lista.slice(0, 12).map((p) => `nº ${p.id}: ${situacaoLegivel(p)}`).join(' · ')
       console.log(`pedidos: ponto de partida gravado com ${lista.length} pedidos — ${resumo}`)
       return
     }
-    let mudou = false
     for (const p of lista) {
       const fase = fasePedido(p)
       const antes = avisosPedidos.pedidos[p.id]
+      // Pedido antigo que só agora entrou na lista: não é novidade.
+      if (!antes && Number(p.id) <= (avisosPedidos.menor ?? 0)) {
+        avisosPedidos.pedidos[p.id] = { fase, avisos: avisosJaPassados(fase) }
+        continue
+      }
       const est: EstadoPedido = antes ?? { fase: 'andamento', avisos: {} }
       if (antes && antes.fase === fase) continue
       est.fase = fase
       avisosPedidos.pedidos[p.id] = est
-      mudou = true
-      const tipo = fase === 'pronto' ? 'pronto' : fase === 'transporte' ? 'transporte' : fase === 'finalizado' ? 'feedback' : null
+      const tipo: TipoAviso | null = fase === 'pronto' || fase === 'transporte' ? fase : null
       if (!tipo || est.avisos[tipo]) continue
+      // Marcado e salvo antes de enviar: se cair no meio, não repete.
       est.avisos[tipo] = Date.now()
-      const tel = await telefoneDoCliente(p.cliente)
-      const oQue =
-        tipo === 'pronto' ? 'aviso de pronto pra retirada' : tipo === 'transporte' ? `aviso de saiu pra entrega (${p.freteTipo || 'forma não informada'})` : 'pedido de feedback com 2 botões'
-      console.log(`pedidos: nº ${p.id} → ${situacaoLegivel(p)} — ${AVISOS_CLIENTE_ATIVOS ? 'avisaria' : 'teste'}: ${tipo} (telefone ${tel ? 'achado' : 'não achado'})`)
-      await avisoTesteEquipe(
-        'Teste do aviso de pedido 🧪',
-        `Pedido nº ${p.id} · agora: ${situacaoLegivel(p)}`,
-        `O cliente receberia: ${oQue} · telefone no site: ${tel ? 'achado' : 'não achado'} · confira no painel se a situação bate`,
-      )
+      salvarAvisosPedidos()
+      await avisarPedido(p, tipo)
     }
-    if (mudou) salvarAvisosPedidos()
+    salvarAvisosPedidos()
   } catch (err) {
     console.error('pedidos: não consegui ler os pedidos do site:', (err as Error).message)
   } finally {
@@ -12030,7 +12190,7 @@ async function verificarPedidos(): Promise<void> {
 }
 function horaDeVerificarPedidos(agora = new Date()): boolean {
   const { minutos } = partesBrasilia(agora)
-  return diaUtil(agora) && minutos >= 8 * 60 && minutos < 19 * 60
+  return diaUtil(agora) && minutos >= 8 * 60 + 30 && minutos < 18 * 60 + 30
 }
 
 // "Acompanhar pedido": the customer sends the order number. The status is told
@@ -12169,10 +12329,7 @@ async function checarLigacaoMeta(): Promise<void> {
       if (r.status !== 200) console.log(`meta: ${ed} → ${r.status} ${r.data?.error?.message ?? ''}`)
     }
     console.log(`meta: token ${valido === false ? 'INVÁLIDO' : 'válido'} · app ${appId || '?'} · contas do WhatsApp: ${[...wabas].join(', ') || 'nenhuma'}`)
-    if (!WABA_ID && wabas.size === 1) {
-      WABA_ID = [...wabas][0]
-      garantirModelosPedido(WABA_ID)
-    }
+    if (!WABA_ID && wabas.size === 1) WABA_ID = [...wabas][0]
     for (const waba of wabas) {
       if (FICHA_ARTE_ATIVA) await garantirFichaArte(waba)
       void statusModeloAviso(waba, false, MODELO_AVISO_CADASTRO).then((r) =>
@@ -12189,6 +12346,7 @@ async function checarLigacaoMeta(): Promise<void> {
       console.log(`meta: conta ${waba} · apps inscritos (${r.status}): ${nomes.join(', ') || 'nenhum'}`)
       const tel = await graphGet(`${waba}/phone_numbers?fields=id,status,webhook_configuration`)
       const nums = (tel.data?.data ?? []).map((n: any) => {
+        if (n?.id) wabaPorNumero.set(String(n.id), waba)
         const wc = n.webhook_configuration ?? {}
         const destino = (u?: string) => { try { return u ? new URL(u).host : '' } catch { return '?' } }
         const hooks = Object.entries(wc).map(([k, v]) => `${k}=${destino(String(v))}`).join(' ')
@@ -12210,7 +12368,6 @@ async function checarLigacaoMeta(): Promise<void> {
 serve({ fetch: app.fetch, port: PORT }, (info) => {
   console.log(`whatsapp relay listening on :${info.port}`)
   if (EQUIPE_WHATSAPP && WABA_ID) void statusModeloAviso(WABA_ID)
-  if (WABA_ID) garantirModelosPedido(WABA_ID)
   if (WABA_ID) void garantirFichaCadastro(WABA_ID)
   void checarLigacaoMeta()
   void carregarNumerosProprios()
@@ -12221,9 +12378,11 @@ serve({ fetch: app.fetch, port: PORT }, (info) => {
   // lands, and keeps answering if it never does.
   void refreshCatalogFromApi()
   setInterval(() => void refreshCatalogFromApi(), CATALOG_REFRESH_MS)
-  if (CONSULTA_PEDIDOS_SITE) {
-    setTimeout(() => void verificarPedidos(), 60 * 1000)
-    setInterval(() => { if (horaDeVerificarPedidos()) void verificarPedidos() }, 60 * 60 * 1000)
+  setTimeout(() => void testarDirectSendUmaVez().catch((err) => console.error('direct-send: teste:', err)), 45 * 1000)
+  if (AVISOS_PEDIDO) {
+    const ver = () => { if (horaDeVerificarPedidos()) void verificarPedidos() }
+    setTimeout(ver, 60 * 1000)
+    setInterval(ver, 60 * 60 * 1000)
   }
   setInterval(() => void verificarRetomadas().catch((err) => console.error('retomada:', err)), 10 * 60 * 1000)
   setInterval(() => {
