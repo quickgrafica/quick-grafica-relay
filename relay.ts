@@ -4013,6 +4013,21 @@ function logMessage(entry: LogEntry): number {
   return entry.seq
 }
 
+// 22/12: o áudio entra no log como "[áudio]" e, transcrito, vira o texto falado,
+// pra que o histórico das próximas respostas tenha o que o cliente disse.
+function trocarTextoDoLog(chatId: string, seq: number, texto: string): void {
+  const e = log.find((x) => x.chatId === chatId && x.seq === seq)
+  if (!e) return
+  e.text = texto
+  registrarNoLog(e)
+  try {
+    writeFileSync(LOG_TMP, JSON.stringify(log))
+    renameSync(LOG_TMP, LOG_FILE)
+  } catch (err) {
+    console.error('log: failed to persist conversas.json:', err)
+  }
+}
+
 // --- Shadow mode: what Sophia would have sent (see WHATSAPP_NUMEROS_SOMBRA) ---
 
 interface SombraEntry {
@@ -7685,6 +7700,56 @@ async function baixarMidia(mediaId: string, maxBytes: number): Promise<{ dados: 
   }
 }
 
+// 22/12 (pedido do dono): a Sophia passa a entender áudio. A IA dela não
+// ouve áudio, então o áudio do cliente é transcrito pela OpenAI (gpt-transcribe)
+// e entra na conversa como texto, seguindo o fluxo normal. Sem OPENAI_API_KEY no
+// Railway, ou se a transcrição falhar, fica como antes ("[áudio]").
+const OPENAI_API_KEY = env('OPENAI_API_KEY')
+const TRANSCRICAO_MODELO = env('OPENAI_TRANSCRICAO_MODELO') || 'gpt-transcribe'
+const AUDIO_MAX_BYTES = 20 * 1024 * 1024
+const AUDIO_TIMEOUT_MS = 30_000
+if (OPENAI_API_KEY) console.log(`audio: transcrição ligada (${TRANSCRICAO_MODELO})`)
+else console.log('audio: sem OPENAI_API_KEY — áudio fica sem transcrição')
+const EXTENSAO_AUDIO: Record<string, string> = {
+  'audio/ogg': 'ogg', 'audio/opus': 'ogg', 'audio/mpeg': 'mp3', 'audio/mp3': 'mp3', 'audio/mp4': 'm4a',
+  'audio/m4a': 'm4a', 'audio/x-m4a': 'm4a', 'audio/aac': 'm4a', 'audio/amr': 'amr', 'audio/wav': 'wav',
+  'audio/x-wav': 'wav', 'audio/webm': 'webm', 'audio/flac': 'flac',
+}
+async function transcreverAudio(chatId: string, mediaId?: string): Promise<string | undefined> {
+  if (!OPENAI_API_KEY || !mediaId) return undefined
+  const inicio = Date.now()
+  const r = await baixarMidia(mediaId, AUDIO_MAX_BYTES)
+  if ('erro' in r) {
+    console.error(`audio: ${chatId} download: ${r.erro}`)
+    return undefined
+  }
+  const ext = EXTENSAO_AUDIO[r.mime] ?? 'ogg'
+  try {
+    const form = new FormData()
+    form.append('file', new Blob([new Uint8Array(r.dados)], { type: r.mime || 'audio/ogg' }), `audio.${ext}`)
+    form.append('model', TRANSCRICAO_MODELO)
+    form.append('languages[]', 'pt')
+    form.append('prompt', 'Cliente de uma gráfica no WhatsApp pedindo orçamento: cartão de visita, panfleto, banner, adesivo, lona, tatuagem temporária, quantidades e medidas em centímetros.')
+    const res = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${OPENAI_API_KEY}` },
+      body: form,
+      signal: AbortSignal.timeout(AUDIO_TIMEOUT_MS),
+    })
+    const corpo = (await res.json().catch(() => ({}))) as { text?: string; error?: { message?: string } }
+    if (!res.ok) {
+      console.error(`audio: ${chatId} transcrição falhou (${res.status}): ${corpo.error?.message?.slice(0, 200) ?? ''}`)
+      return undefined
+    }
+    const texto = (corpo.text ?? '').replace(/\s+/g, ' ').trim()
+    console.log(`audio: ${chatId} ${Math.round(r.dados.length / 1024)} KB transcrito em ${Date.now() - inicio} ms (${texto.length} caracteres)`)
+    return texto || undefined
+  } catch (err) {
+    console.error(`audio: ${chatId} transcrição falhou: ${String(err).slice(0, 200)}`)
+    return undefined
+  }
+}
+
 // Page count without a PDF library: page objects are "/Type /Page" (the page
 // tree root is "/Pages"). PDFs with compressed object streams hide them, so
 // 0 means "unknown" — those still go, bounded by PDF_MAX_BYTES.
@@ -10425,6 +10490,7 @@ function parseMessages(payload: WaWebhookPayload): Promise<void>[] {
         const chatId = chatKey(msg.from, numero)
         const base = { wamid: msg.id, from: chatId, pushName, type: msg.type }
         let logText = `(${msg.type})`
+        let audioId: string | undefined
 
         switch (msg.type) {
           case 'text':
@@ -10444,6 +10510,7 @@ function parseMessages(payload: WaWebhookPayload): Promise<void>[] {
           case 'audio':
             enqueue({ ...base, mediaId: msg.audio?.id, mimeType: msg.audio?.mime_type })
             logText = '[áudio]'
+            audioId = msg.audio?.id
             break
           case 'video':
             enqueue({ ...base, text: msg.video?.caption, mediaId: msg.video?.id, mimeType: msg.video?.mime_type })
@@ -10452,6 +10519,7 @@ function parseMessages(payload: WaWebhookPayload): Promise<void>[] {
           case 'voice':
             enqueue({ ...base, mediaId: msg.voice?.id, mimeType: msg.voice?.mime_type })
             logText = '[mensagem de voz]'
+            audioId = msg.voice?.id
             break
           case 'sticker':
             enqueue({ ...base, mediaId: msg.sticker?.id, mimeType: msg.sticker?.mime_type })
@@ -10555,7 +10623,19 @@ function parseMessages(payload: WaWebhookPayload): Promise<void>[] {
           } else {
             // Plain text/media: hold briefly in case more is coming from the same
             // chat (see scheduleBurst) instead of answering a possible fragment.
-            pending.push(scheduleBurst(chatId, msg.id, logText, seq, pushName))
+            // 22/12: áudio é transcrito antes e entra na rajada como texto.
+            if (audioId && OPENAI_API_KEY && !descartar) {
+              const id = audioId
+              pending.push(
+                transcreverAudio(chatId, id).then((falado) => {
+                  const texto = falado ? `[áudio] ${falado}` : logText
+                  if (falado) trocarTextoDoLog(chatId, seq, texto)
+                  return scheduleBurst(chatId, msg.id, texto, seq, pushName)
+                }),
+              )
+            } else {
+              pending.push(scheduleBurst(chatId, msg.id, logText, seq, pushName))
+            }
           }
         }
       }
