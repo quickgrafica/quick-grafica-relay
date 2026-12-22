@@ -11394,15 +11394,19 @@ app.get('/aviso-equipe', async (c) => {
 })
 
 // Situação do Direct Send: modo, bloqueios e últimos eventos. &teste=1 manda os
-// avisos de exemplo entre os números da própria gráfica (nunca a um cliente).
+// avisos de exemplo entre os números da própria gráfica (nunca a um cliente);
+// &pedido=<nº> manda à equipe o aviso de um pedido real (só no modo teste).
 app.get('/direct-send', async (c) => {
   if (c.req.query('token') !== DASHBOARD_TOKEN) return c.json({ error: 'unauthorized' }, 401)
   const teste = c.req.query('teste') === '1' ? await testarDirectSend() : undefined
+  const num = (c.req.query('pedido') ?? '').replace(/\D/g, '')
+  const pedido = num ? await testarAvisoDoPedido(num).catch((err) => `falhou: ${(err as Error).message}`) : undefined
   return c.json({
     avisosDePedido: AVISOS_PEDIDO || 'desligado',
     bloqueios: directSend.bloqueios,
     eventos: [...directSend.eventos].reverse(),
     teste,
+    pedido,
   })
 })
 
@@ -11790,7 +11794,7 @@ const SIT_FINALIZADO = new Set(['6', '11'])
 const SIT_CANCELADO = new Set(['7', '8', '13'])
 // Sobe quando a tabela muda: o próximo ciclo grava um novo ponto de partida
 // em vez de tratar a correção como mudança de situação dos pedidos.
-const VERSAO_SITUACOES = 2
+const VERSAO_SITUACOES = 3
 
 interface PedidoSite { id: string; cliente: string; freteTipo: string; rastreio: string; codigos: string[] }
 type FasePedido = 'pronto' | 'transporte' | 'finalizado' | 'cancelado' | 'andamento'
@@ -11845,33 +11849,58 @@ function lerPedidoSite(r: unknown): PedidoSite | null {
     codigos,
   }
 }
-let ordemPaginasLogada = false
-// The 50 newest orders. Page order isn't documented, so page 1 and the last two
-// pages are read and the newest ids kept.
-async function pedidosRecentes(qtd = 50): Promise<PedidoSite[]> {
-  const primeira = await getApiSite('/pedidos?pagina=1')
-  if (primeira.status !== 200) throw new Error(`HTTP ${primeira.status}`)
-  const d = (primeira.data ?? {}) as { registros?: unknown[]; paginacao?: { total_paginas?: unknown } }
-  let regs = Array.isArray(d.registros) ? [...d.registros] : []
-  const total = Number(d.paginacao?.total_paginas) || 1
-  for (const pg of [total, total - 1]) {
-    if (pg <= 1) continue
-    const r = await getApiSite(`/pedidos?pagina=${pg}`)
-    const dd = (r.data ?? {}) as { registros?: unknown[] }
-    if (Array.isArray(dd.registros)) regs = regs.concat(dd.registros)
+// Os pedidos mais novos. A lista vem do mais antigo para o mais novo, e o
+// total_paginas da API está errado (22/12: dizia 145, com a 145ª acabando no nº
+// 7205, quando os pedidos novos já passavam do 14557). A última página é
+// procurada de verdade, e a partir daí só se confere se apareceu outra.
+let ultimaPaginaPedidos = 0
+async function paginaDePedidos(pg: number): Promise<PedidoSite[]> {
+  const r = await getApiSite(`/pedidos?pagina=${pg}`)
+  if (r.status === 404) return [] // passou do fim
+  if (r.status !== 200) throw new Error(`HTTP ${r.status}`)
+  const regs = (r.data as { registros?: unknown[] } | null)?.registros
+  return (Array.isArray(regs) ? regs : []).map(lerPedidoSite).filter((p): p is PedidoSite => !!p)
+}
+async function pedidosRecentes(qtd = 150): Promise<PedidoSite[]> {
+  const maior = (l: PedidoSite[]) => Math.max(0, ...l.map((p) => Number(p.id) || 0))
+  let lo = Math.max(1, ultimaPaginaPedidos)
+  let topo = maior(await paginaDePedidos(lo))
+  if (!topo && lo > 1) {
+    lo = 1
+    topo = maior(await paginaDePedidos(1))
   }
+  // Existe página depois quando ela traz pedido mais novo que a anterior.
+  let passo = 1
+  let hi = 0
+  while (!hi) {
+    const m = maior(await paginaDePedidos(lo + passo))
+    if (m > topo) {
+      lo += passo
+      topo = m
+      passo *= 2
+    } else hi = lo + passo
+    if (lo > 100_000) throw new Error('lista de pedidos sem fim')
+  }
+  while (hi - lo > 1) {
+    const meio = Math.floor((lo + hi) / 2)
+    const m = maior(await paginaDePedidos(meio))
+    if (m > topo) {
+      lo = meio
+      topo = m
+    } else hi = meio
+  }
+  if (lo !== ultimaPaginaPedidos) console.log(`pedidos: última página é a ${lo}, mais novo nº ${topo}`)
+  ultimaPaginaPedidos = lo
   const vistos = new Map<string, PedidoSite>()
-  for (const r of regs) {
-    const p = lerPedidoSite(r)
-    if (p) vistos.set(p.id, p)
-  }
-  const lista = [...vistos.values()].sort((x, y) => Number(y.id) - Number(x.id))
-  if (!ordemPaginasLogada) {
-    ordemPaginasLogada = true
-    const ids1 = (Array.isArray(d.registros) ? d.registros : []).map((r) => lerPedidoSite(r)?.id).filter(Boolean)
-    console.log(`pedidos: ${total} página(s); página 1 vai do nº ${ids1[0] ?? '?'} ao nº ${ids1[ids1.length - 1] ?? '?'}; mais novo lido nº ${lista[0]?.id ?? '?'}`)
-  }
-  return lista.slice(0, qtd)
+  for (let pg = lo; pg > 0 && pg > lo - 5 && vistos.size < qtd; pg--) for (const p of await paginaDePedidos(pg)) vistos.set(p.id, p)
+  return [...vistos.values()].sort((x, y) => Number(y.id) - Number(x.id)).slice(0, qtd)
+}
+async function pedidoPorNumero(num: string): Promise<PedidoSite | null> {
+  const r = await getApiSite(`/pedido/${encodeURIComponent(num)}`)
+  if (r.status !== 200) throw new Error(`HTTP ${r.status}`)
+  const regs = (r.data as { registros?: unknown } | null)?.registros
+  const p = lerPedidoSite(Array.isArray(regs) ? regs[0] : regs)
+  return p?.id === num ? p : null
 }
 
 // Customer phone, to check that an order belongs to who is asking and to know
@@ -11883,7 +11912,7 @@ async function telefoneDoCliente(clienteId: string): Promise<string | null> {
 }
 async function clienteDoSite(clienteId: string): Promise<{ telefone: string | null; nome?: string } | null> {
   if (!clienteId || caminhoClientes === null) return null
-  const tentativas = caminhoClientes ? [caminhoClientes] : ['/clientes/{id}', '/clientes?id={id}', '/cliente/{id}']
+  const tentativas = caminhoClientes ? [caminhoClientes] : ['/cliente/{id}', '/clientes/{id}', '/clientes?id={id}']
   for (const modelo of tentativas) {
     try {
       const r = await getApiSite(modelo.replace('{id}', encodeURIComponent(clienteId)))
@@ -11894,6 +11923,12 @@ async function clienteDoSite(clienteId: string): Promise<{ telefone: string | nu
         continue
       }
       const o = reg as Record<string, unknown>
+      // Um caminho que ignora o id devolve outro cliente: o aviso iria para a
+      // pessoa errada. Só vale o cadastro com o mesmo id do pedido.
+      if (String(o.id ?? '') !== String(clienteId)) {
+        console.log(`clientes-api: ${modelo} → devolveu outro cadastro, ignorado`)
+        continue
+      }
       if (caminhoClientes === undefined) console.log(`clientes-api: ${modelo} → HTTP 200, campos: ${Object.keys(o).join(',').slice(0, 500)}`)
       caminhoClientes = modelo
       // Cadastro de empresa: "Oi, Comercial!" não é nome de gente.
@@ -11930,6 +11965,7 @@ interface EstadoDirectSend {
   enviados: Record<string, { rotulo: string; at: number; avisar: boolean }>
   eventos: Array<{ at: string; texto: string }>
   testado?: number
+  pedidoTestado?: string
 }
 let directSend: EstadoDirectSend = { bloqueios: {}, enviados: {}, eventos: [] }
 try {
@@ -12139,7 +12175,7 @@ async function verificarPedidos(): Promise<void> {
   if (!AVISOS_PEDIDO || verificandoPedidos || !raizApiSite()) return
   verificandoPedidos = true
   try {
-    const lista = await pedidosRecentes(50)
+    const lista = await pedidosRecentes()
     // Ligar, trocar de modo ou voltar depois de um mês parado grava um novo
     // ponto de partida: o que mudou antes não vira um monte de avisos velhos.
     const primeiraVez =
@@ -12202,10 +12238,9 @@ async function responderAcompanhamento(chatId: string, texto: string): Promise<b
   const num = texto.match(/\b(\d{3,8})\b/)?.[1]
   if (!num || !raizApiSite()) return false
   try {
-    const lista = await pedidosRecentes(150)
-    const p = lista.find((x) => x.id === num)
+    const p = await pedidoPorNumero(num)
     if (!p) {
-      console.log(`pedidos: consulta do nº ${num} — não está entre os recentes (chatId=${chatId})`)
+      console.log(`pedidos: consulta do nº ${num} — não achado (chatId=${chatId})`)
       return false
     }
     const tel = await telefoneDoCliente(p.cliente)
@@ -12232,46 +12267,18 @@ async function responderAcompanhamento(chatId: string, texto: string): Promise<b
   }
 }
 
-// 22/12: o painel mostra "Pedido #14557 · N° 22724" e a lista da API acaba no
-// 7205. SONDA_PEDIDO (números separados por vírgula) consulta cada um nos
-// caminhos conhecidos e registra só nomes de campos, números de identificação,
-// situação e datas — nada do cliente. Vazio = não roda.
-async function sondarPedidoSite(): Promise<void> {
-  const nums = env('SONDA_PEDIDO').split(/\D+/).filter(Boolean).slice(0, 4)
-  if (!nums.length || !raizApiSite()) return
-  const seguro = (o: unknown, nivel = 0): unknown => {
-    if (Array.isArray(o)) return [`${o.length} registro(s)`, ...o.slice(0, 3).map((x) => seguro(x, nivel + 1))]
-    if (!o || typeof o !== 'object') return typeof o
-    return Object.fromEntries(
-      Object.entries(o as Record<string, unknown>).map(([k, v]) => {
-        if (v && typeof v === 'object') return [k, nivel < 3 ? seguro(v, nivel + 1) : '…']
-        const mostra = /^(id|ftp|numero|num|codigo|cod|pedido|pedido_id|id_pedido|item|situacao|total_paginas|total|pagina)$|status|^data|_data|prazo/i.test(k)
-        return [k, mostra && /^[\d\s:./T-]*$/.test(String(v ?? '')) ? v : `(${typeof v})`]
-      }),
-    )
-  }
-  const ver = async (caminho: string) => {
-    try {
-      const r = await getApiSite(caminho)
-      console.log(`sonda-pedido: ${caminho} → HTTP ${r.status} ${JSON.stringify(seguro(r.data)).slice(0, 1800)}`)
-      return r.data
-    } catch (err) {
-      console.log(`sonda-pedido: ${caminho} → falhou: ${(err as Error).message}`)
-      return null
-    }
-  }
-  for (const n of nums) for (const c of ['/pedido/', '/pedidos/item/']) await ver(`${c}${n}`)
-  const itens = (await ver('/pedidos/itens?pagina=1')) as { paginacao?: { total_paginas?: unknown } } | null
-  const ult = Number(itens?.paginacao?.total_paginas) || 0
-  if (ult > 1) await ver(`/pedidos/itens?pagina=${ult}`)
-  // A lista de pedidos está mesmo em ordem? Primeiro e último de algumas páginas.
-  const p1 = (await getApiSite('/pedidos?pagina=1')).data as { paginacao?: { total_paginas?: unknown } } | null
-  const tot = Number(p1?.paginacao?.total_paginas) || 1
-  for (const pg of [...new Set([1, 2, Math.floor(tot / 2), tot - 1, tot, tot + 1])].filter((x) => x > 0)) {
-    const d = (await getApiSite(`/pedidos?pagina=${pg}`)).data as { registros?: unknown[] } | null
-    const ids = (Array.isArray(d?.registros) ? d.registros : []).map((x) => Number((x as { id?: unknown })?.id))
-    console.log(`sonda-pedido: lista pág. ${pg}/${tot}: ${ids.length} pedidos, menor ${Math.min(...ids)}, maior ${Math.max(...ids)}`)
-  }
+// O aviso de um pedido real, só para a equipe, sem esperar mudar de situação.
+// Pela página /direct-send?pedido=<nº> ou, uma vez, por SONDA_PEDIDO no Railway.
+async function testarAvisoDoPedido(num: string): Promise<string> {
+  if (AVISOS_PEDIDO !== 'teste') return 'só funciona com AVISOS_PEDIDO=teste'
+  const p = await pedidoPorNumero(num)
+  if (!p) return `pedido nº ${num} não achado no site`
+  const fase = fasePedido(p)
+  const onde = `pedido nº ${num}: ${p.codigos.length} item(ns), ${p.codigos.map(nomeSituacao).join(' / ')}`
+  console.log(`pedidos: ${onde}`)
+  if (fase !== 'pronto' && fase !== 'transporte') return `${onde} — ainda não geraria aviso (todos os itens precisam estar prontos ou em transporte)`
+  await avisarPedido(p, fase)
+  return `${onde} — aviso enviado à equipe`
 }
 
 // Sonda de 14/12: para cada código de situação que aparece nos pedidos mais
@@ -12422,7 +12429,12 @@ serve({ fetch: app.fetch, port: PORT }, (info) => {
   void refreshCatalogFromApi()
   setInterval(() => void refreshCatalogFromApi(), CATALOG_REFRESH_MS)
   setTimeout(() => void testarDirectSendUmaVez().catch((err) => console.error('direct-send: teste:', err)), 45 * 1000)
-  setTimeout(() => void sondarPedidoSite().catch((err) => console.error('sonda-pedido:', err)), 15 * 1000)
+  const pedidoTeste = env('SONDA_PEDIDO').match(/\d+/)?.[0]
+  if (pedidoTeste && directSend.pedidoTestado !== pedidoTeste) {
+    directSend.pedidoTestado = pedidoTeste
+    if (salvarDirectSend())
+      setTimeout(() => void testarAvisoDoPedido(pedidoTeste).then((t) => console.log(`pedidos: teste → ${t}`)).catch((err) => console.error('pedidos: teste:', err)), 50 * 1000)
+  }
   if (AVISOS_PEDIDO) {
     // No teste só a equipe recebe: confere a cada 5 min, a qualquer hora, até
     // no recesso. Para cliente, de hora em hora e só no horário comercial.
