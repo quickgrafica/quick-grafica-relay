@@ -1849,6 +1849,19 @@ function describeApiEntry(e: CatalogEntry, p: ApiProduct): string {
     )
     const aviso = tierWarning(tiers)
     if (aviso) lines.push(aviso)
+    // 22/12 (Catarina): 50 ventarolas, e a Sophia só disse "o mínimo é 500",
+    // sem preço e sem a Ventarola Express. Abaixo da menor faixa, a ficha diz o
+    // que fazer.
+    const menor = Math.min(...tiers.map((t) => t.min))
+    if (quantidadeFoco && quantidadeFoco < menor) {
+      lines.push(
+        `⚠️ ${quantidadeFoco}un ESTÁ ABAIXO DO MÍNIMO DESTE PRODUTO (${menor}un): na mesma resposta, dê o valor de ${menor}un e ofereça a versão que atende ${quantidadeFoco}un (veja "Quantidade mínima" nas instruções e busque por ela). Nunca responda só que o mínimo é ${menor}.`,
+      )
+    }
+    // 22/12 (Anne): "Os valores por unidade são:" seguido só das faixas.
+    if (tiers.some((t) => t.perUnit)) {
+      lines.push('Ao passar valores: cada quantidade com o preço ao lado (ex.: "10 un — R$ 39,90 cada"), nunca a faixa sem o preço.')
+    }
     // 18/10: "Folha com corte especial em Vinil Adesivo, SRA3" at R$ 9,90/un was
     // quoted as 100 stickers x R$ 9,90 = R$ 990 — the "un" is a sheet holding
     // ~50 stickers (the right total was R$ 25,80). Said here, on the product.
@@ -5251,6 +5264,7 @@ function avisoRecesso(agora = new Date()): string | undefined {
       'Você continua tirando dúvidas e passando valores e quantidades (busque no catálogo como sempre) e, se o cliente quiser, o link do produto no site. ' +
         'A lista de quantidade usa as quantidades da busca, cada uma com o total na descrição; quando ele escolher uma quantidade, responda com o valor dela (ex.: "50 un saem por R$ 150,00") antes de falar das férias. ' +
         'O link é sempre o da linha LINK DO PRODUTO NO SITE da busca; se a busca não trouxer link, diga o nome do produto pra ele procurar no site, nunca mande a página inicial como se fosse o link do produto. ' +
+        'Não prometa que o valor de hoje vale na volta: diga que é o valor de hoje pela tabela do site e que ele é confirmado quando o pedido for feito, a partir da volta. ' +
       'Não feche pedido: não pergunte prazo, arte, entrega nem pagamento, não peça ficha e não chame `oferecer_fechamento`. ' +
       `Se ele quiser fazer o pedido, diga com gentileza que os pedidos voltam a partir de ${voltaDosPedidos(agora)} e que é só chamar a partir desse dia. ` +
       'Pedido que já foi feito (status, retirada, pagamento): chame a equipe como sempre.'
@@ -7607,6 +7621,11 @@ interface Burst {
 const bursts = new Map<string, Burst>()
 const BURST_QUIET_MS = 5000
 const BURST_MAX_MS = 20000
+// 22/12: duas fotos (Rosa) e um PDF + PNG (Catarina) chegaram de 5 a 8 s uma
+// da outra e cada uma teve resposta própria (lista e despedida em dobro).
+// Depois de foto ou arquivo, a espera é maior.
+const BURST_QUIET_MIDIA_MS = 10000
+const EH_MIDIA = /^\[(imagem|documento|v[ií]deo|figurinha|sticker)\]/i
 
 function fireBurst(chatId: string): void {
   const burst = bursts.get(chatId)
@@ -7734,7 +7753,8 @@ function scheduleBurst(chatId: string, wamid: string, text: string, seq: number,
     if (pushName) existing.pushName = pushName
     clearTimeout(existing.timer)
     const elapsed = Date.now() - existing.startedAt
-    const wait = Math.max(0, Math.min(BURST_QUIET_MS, BURST_MAX_MS - elapsed))
+    const quieto = existing.texts.some((t) => EH_MIDIA.test(t)) ? BURST_QUIET_MIDIA_MS : BURST_QUIET_MS
+    const wait = Math.max(0, Math.min(quieto, BURST_MAX_MS - elapsed))
     existing.timer = setTimeout(() => fireBurst(chatId), wait)
     return new Promise((resolve) => {
       const prevFinish = existing.finish
@@ -7751,7 +7771,7 @@ function scheduleBurst(chatId: string, wamid: string, text: string, seq: number,
       lastWamid: wamid,
       pushName,
       startedAt: Date.now(),
-      timer: setTimeout(() => fireBurst(chatId), BURST_QUIET_MS),
+      timer: setTimeout(() => fireBurst(chatId), EH_MIDIA.test(text) ? BURST_QUIET_MIDIA_MS : BURST_QUIET_MS),
       finish: resolve,
     }
     bursts.set(chatId, burst)
@@ -8306,7 +8326,7 @@ function semFraseCortada(text: string): string {
 
 // "Oi", "olá, tudo bem?", "bom dia!", "boa tarde Sophia" — a greeting and
 // nothing else. Anything with a request in it ("oi, quero banner") is not one.
-const SAUDACAO = /^(oi+e?|ol[aá]+|opa|e a[ií]|eai|hey|hello|hi|bom dia|boa tarde|boa noite|tudo bem|td bem|tudo bom|como vai|sophia|quick|gr[aá]fica|pessoal|amig[oa]|moc[ao])$/
+const SAUDACAO = /^(oi+e?|ol[aá]+|opa|e a[ií]|eai|hey|hello|hi|bom dia|boa tarde|boa noite|tudo bem|td bem|tudo bom|como vai|sophia|quick|gr[aá]fica|pes+oal|amig[oa]|moc[ao])$/
 // The whole message must be the ad's generic text; "vi o anúncio do banner,
 // quanto custa?" names a product and goes on as usual.
 const MENSAGEM_PADRAO_ANUNCIO = /^(?=.*(anuncio|interesse|informac))(ola|oi|bom dia|boa tarde|boa noite)?[\s!,.]*(?=\S)((vi (seu|o) anuncio|tenho interesse)[\s,.!]*(e )?)?(((gostaria|queria|quero)( de)? )?(saber )?mais informac(ao|oes)( sobre (os produtos|o produto|isso|esse produto|o anuncio))?)?[\s!.]*$/
@@ -8317,6 +8337,11 @@ function ehSaudacao(texto: string): boolean {
     .split(/\s+/)
     .filter(Boolean)
   if (!partes.length || partes.length > 8) return false
+  // 22/12 (Thales): "Ola bom diaa" não foi visto como cumprimento e foi pra IA,
+  // que cumprimentou de novo. Letra repetida ("diaa", "boaa") vale igual.
+  return soCumprimentos(partes) || soCumprimentos(partes.map((w) => w.replace(/(.)\1+/g, '$1')))
+}
+function soCumprimentos(partes: string[]): boolean {
   // Greedy left-to-right: every word must belong to some greeting phrase.
   let i = 0
   while (i < partes.length) {
@@ -9158,7 +9183,10 @@ const SAUDACAO_INICIO = /^(ol[aá]+|oi+e?|bom dia|boa tarde|boa noite|e a[ií])(
 const BOAS_VINDAS = /^que bom (que voc[eê] (chegou|veio|entrou|nos procurou)[^.!?\n]{0,40}|(te )?(ver|falar)[^.!?\n]{0,30})[!.]+\s*/i
 function semSaudacaoRepetida(chatId: string, texto: string, seq: number): string {
   const ini = inicioDaConversa(chatId, seq)
-  const jaFalou = log.some((e) => e.chatId === chatId && e.direction === 'out' && (e.seq ?? 0) < seq && e.timestamp >= ini)
+  // 22/12 (Thales): a apresentação sai neste mesmo turno, com seq maior que a
+  // mensagem do cliente, e o "Olá, Thales, tudo bem?" da IA passava. Qualquer
+  // saída desta conversa conta (a fila do chat garante que é deste turno ou de antes).
+  const jaFalou = log.some((e) => e.chatId === chatId && e.direction === 'out' && e.timestamp >= ini)
   if (!jaFalou) return texto
   let novo = texto.trimStart()
   const m = novo.match(SAUDACAO_INICIO)
@@ -9178,6 +9206,24 @@ function semSaudacaoRepetida(chatId: string, texto: string, seq: number): string
   else novo = novo.charAt(0).toUpperCase() + novo.slice(1)
   console.log(`ai: cumprimento repetido tirado da resposta (chatId=${chatId})`)
   return novo
+}
+
+// 22/12 (Rosa): "Aqui está o link do produto no site." e, na frase seguinte,
+// "Não tenho o link específico desse produto". Frase que entrega um link que
+// não está na mensagem sai.
+const ENTREGA_LINK = /(^|[^a-zà-ú])(aqui est[aá]|segue|t[aá] aqui|vai abaixo|abaixo est[aá])(?![a-zà-ú])[^.!?\n]*\blink\b|\blink\b[^.!?\n]*\b(abaixo|a seguir)\b/i
+function semLinkPrometido(chatId: string, texto: string): string {
+  if (!texto || /https?:\/\//i.test(texto) || !/\blink\b/i.test(texto)) return texto
+  const frases = texto.split(/(?<=[.!?])[ \t]+|\n/)
+  const fica = frases.filter((f) => !ENTREGA_LINK.test(f))
+  if (fica.length === frases.length || !fica.join('').trim()) return texto
+  console.log(`ai: frase de link sem link tirada da resposta (chatId=${chatId})`)
+  return texto
+    .split('\n')
+    .map((linha) => linha.split(/(?<=[.!?])[ \t]+/).filter((f) => !ENTREGA_LINK.test(f)).join(' '))
+    .filter((linha, i, todas) => linha.trim() || (i > 0 && todas[i - 1].trim()))
+    .join('\n')
+    .trim()
 }
 
 // 15/12: o cliente disse que a arte "está em confecção" e, dois minutos
@@ -9822,6 +9868,7 @@ async function handleWithAIInterno(
         replyText = semPrecoAntesDoResumo(chatId, replyText, userText)
         replyText = semSaudacaoRepetida(chatId, replyText, seq)
         replyText = semPerguntaDeArteRepetida(chatId, replyText, seq)
+        replyText = semLinkPrometido(chatId, replyText)
         // 14/12 21h43: os 1.000 folders sumiram do resumo (o Haiku não seguiu
         // a lista de itens guardados) e o pedido fechou só com o cartão. O
         // resumo que deixa de fora um item guardado volta pra ser refeito,
@@ -9932,7 +9979,7 @@ async function handleWithAIInterno(
         const pOpc = (showOptions.input as { pergunta?: unknown })?.pergunta
         // "Qual você prefere?" over "Não, só isso / Quero mais um item" (28/11
         // 17:50): the real question was the last line of the text above.
-        const textoAntes = textOf(response.content)
+        const textoAntes = semLinkPrometido(chatId, textOf(response.content))
         const qTexto = ultimaPergunta(textoAntes)
         if (typeof pOpc === 'string' && /^(qual|o que) (voc[eê] )?(prefere|escolhe)\??$/i.test(pOpc.trim()) && qTexto.endsWith('?')) {
           ;(showOptions.input as { pergunta?: string }).pergunta = qTexto
@@ -9975,7 +10022,7 @@ async function handleWithAIInterno(
         } else {
           console.error(`ai: oferecer_fechamento sem valor_total válido (chatId=${chatId}): ${JSON.stringify(oi.valor_total)}`)
         }
-        const { corpo, pergunta } = separarFechamento(textOf(response.content))
+        const { corpo, pergunta } = separarFechamento(semLinkPrometido(chatId, textOf(response.content)))
         // The order just closed (this is the turn after the "Fechar pedido"
         // tap, or right after it): no new buttons and no "mais alguma coisa?".
         if (fechouAgora(chatId)) {
