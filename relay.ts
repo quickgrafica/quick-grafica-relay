@@ -12232,6 +12232,48 @@ async function responderAcompanhamento(chatId: string, texto: string): Promise<b
   }
 }
 
+// 22/12: o painel mostra "Pedido #14557 · N° 22724" e a lista da API acaba no
+// 7205. SONDA_PEDIDO (números separados por vírgula) consulta cada um nos
+// caminhos conhecidos e registra só nomes de campos, números de identificação,
+// situação e datas — nada do cliente. Vazio = não roda.
+async function sondarPedidoSite(): Promise<void> {
+  const nums = env('SONDA_PEDIDO').split(/\D+/).filter(Boolean).slice(0, 4)
+  if (!nums.length || !raizApiSite()) return
+  const seguro = (o: unknown, nivel = 0): unknown => {
+    if (Array.isArray(o)) return [`${o.length} registro(s)`, ...o.slice(0, 3).map((x) => seguro(x, nivel + 1))]
+    if (!o || typeof o !== 'object') return typeof o
+    return Object.fromEntries(
+      Object.entries(o as Record<string, unknown>).map(([k, v]) => {
+        if (v && typeof v === 'object') return [k, nivel < 3 ? seguro(v, nivel + 1) : '…']
+        const mostra = /^(id|ftp|numero|num|codigo|cod|pedido|pedido_id|id_pedido|item|situacao|total_paginas|total|pagina)$|status|^data|_data|prazo/i.test(k)
+        return [k, mostra && /^[\d\s:./T-]*$/.test(String(v ?? '')) ? v : `(${typeof v})`]
+      }),
+    )
+  }
+  const ver = async (caminho: string) => {
+    try {
+      const r = await getApiSite(caminho)
+      console.log(`sonda-pedido: ${caminho} → HTTP ${r.status} ${JSON.stringify(seguro(r.data)).slice(0, 1800)}`)
+      return r.data
+    } catch (err) {
+      console.log(`sonda-pedido: ${caminho} → falhou: ${(err as Error).message}`)
+      return null
+    }
+  }
+  for (const n of nums) for (const c of ['/pedido/', '/pedidos/item/']) await ver(`${c}${n}`)
+  const itens = (await ver('/pedidos/itens?pagina=1')) as { paginacao?: { total_paginas?: unknown } } | null
+  const ult = Number(itens?.paginacao?.total_paginas) || 0
+  if (ult > 1) await ver(`/pedidos/itens?pagina=${ult}`)
+  // A lista de pedidos está mesmo em ordem? Primeiro e último de algumas páginas.
+  const p1 = (await getApiSite('/pedidos?pagina=1')).data as { paginacao?: { total_paginas?: unknown } } | null
+  const tot = Number(p1?.paginacao?.total_paginas) || 1
+  for (const pg of [...new Set([1, 2, Math.floor(tot / 2), tot - 1, tot, tot + 1])].filter((x) => x > 0)) {
+    const d = (await getApiSite(`/pedidos?pagina=${pg}`)).data as { registros?: unknown[] } | null
+    const ids = (Array.isArray(d?.registros) ? d.registros : []).map((x) => Number((x as { id?: unknown })?.id))
+    console.log(`sonda-pedido: lista pág. ${pg}/${tot}: ${ids.length} pedidos, menor ${Math.min(...ids)}, maior ${Math.max(...ids)}`)
+  }
+}
+
 // Sonda de 14/12: para cada código de situação que aparece nos pedidos mais
 // novos, um pedido de exemplo, para o usuário conferir no painel qual nome
 // cada código tem. Só número do pedido e código vão para o log.
@@ -12380,6 +12422,7 @@ serve({ fetch: app.fetch, port: PORT }, (info) => {
   void refreshCatalogFromApi()
   setInterval(() => void refreshCatalogFromApi(), CATALOG_REFRESH_MS)
   setTimeout(() => void testarDirectSendUmaVez().catch((err) => console.error('direct-send: teste:', err)), 45 * 1000)
+  setTimeout(() => void sondarPedidoSite().catch((err) => console.error('sonda-pedido:', err)), 15 * 1000)
   if (AVISOS_PEDIDO) {
     // No teste só a equipe recebe: confere a cada 5 min, a qualquer hora, até
     // no recesso. Para cliente, de hora em hora e só no horário comercial.
