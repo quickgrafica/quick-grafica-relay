@@ -3566,16 +3566,17 @@ async function cotarMotoboy(dado: EnderecoMotoboy, ficha?: FichaCadastro): Promi
   return texto
 }
 
-// At start, with the credentials in place, one quote to a fixed public
-// address in BH (Prefeitura, Av. Afonso Pena, 1212) so the log shows whether
-// the account answers. No delivery is created.
+// At start, with the credentials in place, one quote to a fixed address on
+// the office's own street (the account's radius is about 5 km; the Prefeitura,
+// at 5.7 km, came back undeliverable on 22/12) so the log shows whether the
+// account answers with a price. No delivery is created.
 async function testarUberNoInicio(): Promise<void> {
   if (!UBER_ATIVO) {
     console.log('uber: credenciais faltando (UBER_CUSTOMER_ID, UBER_CLIENT_ID, UBER_CLIENT_SECRET) — motoboy segue com a equipe')
     return
   }
   try {
-    const t = await cotarMotoboy({ rua: 'Avenida Afonso Pena', numero: '1212', bairro: 'Centro', cidade: 'Belo Horizonte', cep: '30130005' })
+    const t = await cotarMotoboy({ rua: 'Rua São Fidélis', numero: '300', bairro: 'Nova Vista', cidade: 'Belo Horizonte', cep: '31070020' })
     console.log(`uber-teste: ${t.split('\n').slice(0, 2).join(' | ')}`)
   } catch (err) {
     console.error('uber-teste: falhou:', err)
