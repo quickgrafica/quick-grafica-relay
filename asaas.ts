@@ -43,6 +43,8 @@ export function corpoLink(p: PedidoLink, agora: number): Record<string, unknown>
     billingType: p.tipo,
     chargeType: 'DETACHED',
     ...(p.tipo === 'CREDIT_CARD' ? { maxInstallmentCount: 1 } : {}),
+    // O Asaas exige os dias úteis de vencimento também no Pix e no cartão (erro 400 sem eles, 22/12).
+    dueDateLimitDays: 3,
     endDate: diaMais(agora, 7),
     notificationEnabled: false,
     externalReference: p.ref,

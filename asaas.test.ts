@@ -28,6 +28,7 @@ test('corpo do link: uso único, à vista, 7 dias, sem aviso do Asaas', () => {
   assert.equal(b.value, 198.01)
   assert.equal(b.endDate, '2026-12-28')
   assert.equal(b.notificationEnabled, false)
+  assert.equal(b.dueDateLimitDays, 3)
   assert.equal(b.externalReference, 'abc123def0')
   assert.equal('maxInstallmentCount' in corpoLink({ ref: 'abc123def0', valor: 10, tipo: 'PIX' }, agora), false)
 })
