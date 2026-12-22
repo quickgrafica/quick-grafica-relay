@@ -99,7 +99,7 @@ test('mesmo número: DDD conta, nono dígito não', () => {
 test('pergunta de situação do pedido', () => {
   for (const t of ['Oi, meu pedido já está pronto?', 'cadê meu pedido', 'Qual o status do meu serviço?', 'bom dia! meu material ficou pronto?',
     'já foi enviado?', 'tem o código de rastreio?', 'como está meu pedido 14557', 'Meus cartões já chegaram?', 'posso buscar meu pedido?', 'quero acompanhar meu pedido',
-    'Gostaria de saber sobre o andamento do pedido 14557', 'Status 14557', 'qual o status do 14557?']) assert.equal(perguntaDeSituacao(t), true, t)
+    'Gostaria de saber sobre o andamento do pedido 14557', 'Status 14557', 'qual o status do 14557?', 'Fiz pedido pelo site, queria saber o status dele']) assert.equal(perguntaDeSituacao(t), true, t)
   for (const t of ['Quero fazer um pedido', 'quanto tempo demora pra ficar pronto?', 'qual o prazo do pedido?', 'meu pedido veio errado', 'meu pedido está atrasado, que absurdo',
     'quero cancelar meu pedido', 'quanto fica 1000 cartões?', 'a arte já está pronta', 'minha arte já está pronta', 'fechar meu pedido', 'pode enviar pra minha casa?', 'oi',
     'quero cartão de visita com rastreio de lote']) assert.equal(perguntaDeSituacao(t), false, t)

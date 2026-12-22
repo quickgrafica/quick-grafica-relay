@@ -138,6 +138,8 @@ const PERGUNTAS_DE_SITUACAO = [
   /\b(?:pedido|status|situacao|andamento)\s*(?:d[eo]\s+)?(?:n[ro.]*\s*)?#?\d{4,8}\b/,
   /\bja (?:foi |foram |esta |ta )?(?:enviad[oa]s?|postad[oa]s?|saiu)\b/,
   /\b(?:codigo|numero|link) de rastre\w*/,
+  // 22/12: "Fiz pedido pelo site, queria saber o status dele".
+  new RegExp(`\\b(?:fiz|fizemos|tenho|comprei|compramos)\\b.{0,20}\\b(?:um |o |uma )?(?:pedidos?|compra)\\b.{0,40}\\b${ESTADO}\\b`),
 ]
 const RECLAMACAO = /errad|atras|absurd|reclam|cancel|devol|reembols|defeito|problema|rasgad|falt(?:ou|ando)/
 export function perguntaDeSituacao(texto: string): boolean {

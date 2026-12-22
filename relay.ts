@@ -6532,15 +6532,21 @@ async function enviarLinkAposAviso(chatId: string, tipo: TipoLink, pushName?: st
       console.log(`atendente: ${chatId} — a Sophia já disse que a equipe segue aqui, despedida automática não saiu`)
       return
     }
+    // 22/12 (teste do dono, panfleto no cartão): saíram duas despedidas com
+    // obrigada, e nenhuma dizia que o link do cartão vem depois do ok da equipe.
+    const jaAgradeceu = !!ultimaDela && Date.now() - ultimaDela.timestamp < 2 * 60_000 && /obrigad/i.test(ultimaDela.text)
+    const linkVem =
+      tipo === 'pedido' &&
+      Object.values(asaas.cobrancas).some((c) => c.chatId === chatId && c.estado === 'perguntada' && !c.teste && Date.now() - c.at < 10 * 60_000)
     const abreAqui =
       tipo === 'pedido'
-        ? 'Parabéns pelo pedido! 🎉\nJá deixei tudo anotado pro nosso atendimento.'
+        ? `${jaAgradeceu ? '' : 'Parabéns pelo pedido! 🎉\n'}Já deixei tudo anotado pro nosso atendimento.${linkVem ? ' O link de pagamento chega aqui nesta conversa assim que a equipe confirmar.' : ''}`
         : tipo === 'acompanhar'
           ? 'Perfeito! Já deixei anotado que você quer saber do seu pedido.'
           : 'Perfeito! Já deixei anotado o que a gente conversou.'
     const r = await sendText(
       chatId,
-      `${abreAqui}${fora}\n\nAlguém da nossa equipe continua com você aqui mesmo, nesta conversa. Se precisar de mais alguma coisa, estou à disposição.\n\nMuito obrigada! 😊`,
+      `${abreAqui}${fora}\n\nAlguém da nossa equipe continua com você aqui mesmo, nesta conversa. Se precisar de mais alguma coisa, estou à disposição.${jaAgradeceu ? '' : '\n\nMuito obrigada! 😊'}`,
       replyTo,
     )
     if (r.ok) {
@@ -9593,7 +9599,9 @@ async function handleWithAIInterno(
   const montando = Math.max(pendingOrder.get(chatId)?.at ?? 0, itensDoPedido.get(chatId)?.at ?? 0)
   if (
     consultaLiberada(chatId) && !acompanhandoPedido.has(chatId) && !temMidiaPendente(chatId) &&
-    Date.now() - montando > 60 * 60 * 1000 && perguntaDeSituacao(userText)
+    // 22/12: "Fiz pedido pelo site, queria saber o status" logo depois de
+    // fechar outro pedido no chat é o do site, não o que acabou de fechar.
+    (Date.now() - montando > 60 * 60 * 1000 || /\b(pelo|no) site\b/i.test(userText)) && perguntaDeSituacao(userText)
   ) {
     if (await responderSituacao(chatId, userText)) return
     acompanhandoPedido.set(chatId, Date.now())
