@@ -1858,6 +1858,13 @@ function describeApiEntry(e: CatalogEntry, p: ApiProduct): string {
         `⚠️ ${quantidadeFoco}un ESTÁ ABAIXO DO MÍNIMO DESTE PRODUTO (${menor}un): na mesma resposta, dê o valor de ${menor}un e ofereça a versão que atende ${quantidadeFoco}un (veja "Quantidade mínima" nas instruções e busque por ela). Nunca responda só que o mínimo é ${menor}.`,
       )
     }
+    // 22/12 (Thiago): pediu placa 50x50 e a Sophia disse "não temos placa
+    // 50x50", sem lembrar da Placa de PVC Personalizada, de medida livre.
+    if (/placa|cobre placa|pirulito/i.test(p.titulo) && !/personalizad/i.test(p.titulo)) {
+      lines.push(
+        'MEDIDA FIXA: se o cliente quiser outra medida, ofereça a "Placa de PVC - Personalizada" (medida livre, por m²): calcule com `calcular_metro_quadrado` e dê o valor na mesma resposta. Nunca diga que não temos a medida.',
+      )
+    }
     // 22/12 (Anne): "Os valores por unidade são:" seguido só das faixas.
     if (tiers.some((t) => t.perUnit)) {
       lines.push('Ao passar valores: cada quantidade com o preço ao lado (ex.: "10 un — R$ 39,90 cada"), nunca a faixa sem o preço.')

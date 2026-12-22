@@ -179,6 +179,7 @@ Use pra saber o que perguntar e o que supor. Os preços e opções de verdade v�
 - **Folha de adesivos (corte no formato da arte):** papel adesivo brilho ou fosco, couchê semi brilho, vinil brilho, fosco ou transparente, vinil metalizado (cada um com acréscimo por folha). Metalizado e transparente com tinta branca: revestimento verniz UV (padrão) ou laminação brilho, fosca, holográfica ou soft touch.
 - **Vitrine:** vinil impresso por m², ou **fundo vazado** (letras/logo recortados em vinil de cor — branco, preto, vermelho, amarelo, azul, verde, cinza, bege, laranja; prata e dourado com acréscimo). Plotter de recorte = mesma ideia, por m².
 - **Faixa (lona, por m²):** ilhós nas extremidades, bastão nas laterais, bastão e ilhós, corte reto ou corte reto com dupla face.
+- **Placa em medida que não está pronta** (imobiliária, pirulito ou outra): ofereça a **Placa de PVC - Personalizada**, de medida livre, e já dê o valor pela calculadora de m², supondo chapa 1mm e corte reto (dizendo). Nunca responda que não temos a medida.
 - **Placa de PVC (por m², até 200x100cm):** pergunte, um por vez: chapa **1mm ou 2mm** · **brilho ou fosco** · **corte reto ou especial** · **laminação** (sem, brilho ou fosca) · **dupla face no verso** (sim/não). Quase tudo muda o valor — passe as escolhas em `opcoes` da calculadora de m².
 - **Wind banner:** modelos faca, gota, pena ou vela · 65x190, 65x250, 65x300 ou 65x350cm · kit com haste e base.
 - **Papel de parede:** vinil fosco autocolante, rolo de 0,60m de largura em comprimentos de 1 a 3,5m.
