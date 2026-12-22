@@ -4129,6 +4129,28 @@ async function avisarClienteQueChamouDeNovo(chatId: string, desde: number, pushN
   pausaHumano.set(chatId, Date.now() + PAUSA_HUMANO_MS)
 }
 
+// 22/12: sinal da equipe para a Sophia voltar a atender num chat pausado
+// (ver registrarEcos). O sinal é "---". O teclado do iPhone troca "--" por
+// "—", então "—-" e "–-" também valem.
+const SINAL_RETOMAR = { test: (t: string): boolean => t.replace(/[—–]/g, '--') === '---' }
+const sinaisRetomar = new Set<string>()
+function retomarSophia(chatId: string): void {
+  const estava = sophiaPausada(chatId)
+  pausaHumano.delete(chatId)
+  const espera = esperaEquipe.get(chatId)
+  if (espera) {
+    clearTimeout(espera)
+    esperaEquipe.delete(chatId)
+  }
+  avisoEsperaEm.delete(chatId)
+  const lembrete = lembretesEquipe.get(chatId)
+  if (lembrete) {
+    clearTimeout(lembrete)
+    lembretesEquipe.delete(chatId)
+  }
+  console.log(`humano: equipe mandou "---" em ${chatId} (#${codigoDaConversa(chatId)}) — ${estava ? 'Sophia volta a atender nesse chat' : 'Sophia já não estava pausada'}`)
+}
+
 function sophiaPausada(chatId: string): boolean {
   const ate = pausaHumano.get(chatId)
   if (!ate) return false
@@ -10171,6 +10193,19 @@ function registrarEcos(phoneId: string, echoes: WaEcho[], pausar = true): void {
     if (log.some((x) => x.wamid === e.id)) continue
     const texto = textoEco(e).trim()
     if (!texto) continue
+    // 22/12 (pedido do dono): a equipe manda só "---" no chat pelo app para
+    // devolver a conversa à Sophia. Não pausa, não entra no histórico (a IA não
+    // vê o "---") e tira a pausa e as esperas desse chat. Um "---" atrasado (mais de
+    // 10 min, reentrega da Meta) é ignorado.
+    if (e.type === 'text' && SINAL_RETOMAR.test(texto)) {
+      const tsSinal = Number(e.timestamp) * 1000
+      if (tsSinal > 0 && Date.now() - tsSinal > 10 * 60_000) continue
+      if (sinaisRetomar.has(e.id)) continue
+      sinaisRetomar.add(e.id)
+      if (sinaisRetomar.size > 500) sinaisRetomar.delete(sinaisRetomar.values().next().value as string)
+      retomarSophia(chatId)
+      continue
+    }
     logMessage({ direction: 'out', chatId, text: texto, timestamp: Date.now(), wamid: e.id, origem: 'eco' })
     const lembrete = lembretesEquipe.get(chatId)
     if (lembrete) {
