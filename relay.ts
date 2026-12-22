@@ -11696,7 +11696,8 @@ app.post('/asaas/webhook', async (c) => {
   return c.json({ ok: true })
 })
 // Situação do Asaas: /asaas?token=<DASHBOARD_TOKEN>. Com &teste=1 (&valor=10),
-// só no sandbox, manda a pergunta do link para o número de teste.
+// só no sandbox, manda a pergunta do link para o número de teste
+// (&forma=cartao para o link de cartão).
 app.get('/asaas', async (c) => {
   if (c.req.query('token') !== DASHBOARD_TOKEN) return c.json({ error: 'unauthorized' }, 401)
   let chave = 'sem ASAAS_API_KEY'
@@ -11708,12 +11709,14 @@ app.get('/asaas', async (c) => {
   if (c.req.query('teste') === '1') {
     const de = deAsaas()
     const valor = Math.min(Math.max(Number(c.req.query('valor')) || 10, 5), 1000)
+    // &forma=cartao testa o link de cartão de crédito; sem ele, Pix.
+    const forma = /^cart/i.test(c.req.query('forma') ?? '') ? 'CREDIT_CARD' : 'PIX'
     teste = !ASAAS_TESTE
       ? 'o teste só roda no sandbox'
       : !ASAAS_API_KEY || !de || !NUMERO_ASAAS
         ? 'faltam a chave ou o número de teste'
-        : (await perguntarLinkAsaas(chatKey(NUMERO_ASAAS, de), valor, 'Teste do Asaas', 'PIX', undefined, true))
-          ? `pergunta do link de ${brl(valor)} enviada ao número de teste`
+        : (await perguntarLinkAsaas(chatKey(NUMERO_ASAAS, de), valor, 'Teste do Asaas', forma, undefined, true))
+          ? `pergunta do link de ${brl(valor)} (${forma === 'PIX' ? 'Pix' : 'cartão'}) enviada ao número de teste`
           : 'a pergunta não foi enviada (veja os logs)'
   }
   return c.json({
