@@ -12746,7 +12746,7 @@ function salvarAsaas(): boolean {
     return false
   }
 }
-async function asaasApi(metodo: 'GET' | 'POST' | 'DELETE', caminho: string, corpo?: unknown): Promise<{ ok: boolean; status: number; data: unknown }> {
+async function asaasApi(metodo: 'GET' | 'POST' | 'PUT', caminho: string, corpo?: unknown): Promise<{ ok: boolean; status: number; data: unknown }> {
   try {
     const r = await fetch(`${baseAsaas(ASAAS_AMBIENTE)}${caminho}`, {
       method: metodo,
@@ -12852,10 +12852,12 @@ async function asaasPago(ev: EventoAsaas): Promise<void> {
       false,
     )
   }
-  // Link de uso único: depois de pago, sai do ar para ninguém pagar duas vezes.
+  // Depois de pago, o link é desativado para ninguém pagar duas vezes. O
+  // Asaas não deixa apagar link que já gerou cobrança (teste de 22/12).
   if (c.link) {
-    const del = await asaasApi('DELETE', `/paymentLinks/${encodeURIComponent(c.link)}`)
-    if (!del.ok) console.error(`asaas: ${ref} — não tirei o link do ar (HTTP ${del.status}) ${erroAsaas(del.data)}`)
+    const off = await asaasApi('PUT', `/paymentLinks/${encodeURIComponent(c.link)}`, { active: false })
+    if (!off.ok) console.error(`asaas: ${ref} — não desativei o link (HTTP ${off.status}) ${erroAsaas(off.data)}`)
+    else console.log(`asaas: ${ref} — link desativado depois do pagamento`)
   }
 }
 // Uma vez por pedido: retirada com 3 dias úteis, pagamento com 2. Pagamento só de
