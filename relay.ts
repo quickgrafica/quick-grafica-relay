@@ -4,7 +4,7 @@ import { serve } from '@hono/node-server'
 import { createHmac, createHash, timingSafeEqual } from 'node:crypto'
 import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from 'node:fs'
 import Anthropic from '@anthropic-ai/sdk'
-import { avisosJaPassados, bloqueioPorErro, codigoCorreios, diasUteis, grupoDoPedido, textoLembrete, textoResumo, linhaRastreio, linkCorreios, sophiaAvisa, corpoDirectSend, falhasDeEnvio, lerRestricao, mesmoNumeroBR, nomeEntrega, perguntaDeSituacao, resumoSituacao, telefoneBR, textoAvisoPedido, type TipoAviso } from './direct-send.js'
+import { avisosJaPassados, bloqueioPorErro, codigoCorreios, diasUteis, grupoDoPedido, textoLembrete, textoPagamento, textoResumo, linhaRastreio, linkCorreios, sophiaAvisa, corpoDirectSend, falhasDeEnvio, lerRestricao, mesmoNumeroBR, nomeEntrega, perguntaDeSituacao, resumoSituacao, telefoneBR, textoAvisoPedido, type TipoAviso } from './direct-send.js'
 
 // Load .env — real env wins.
 try {
@@ -11837,7 +11837,7 @@ const SIT_CANCELADO = new Set(['7', '8', '13'])
 // em vez de tratar a correção como mudança de situação dos pedidos.
 const VERSAO_SITUACOES = 3
 
-interface PedidoSite { id: string; cliente: string; freteTipo: string; rastreio: string; codigos: string[]; data: number }
+interface PedidoSite { id: string; cliente: string; freteTipo: string; rastreio: string; codigos: string[]; data: number; arte: string[] }
 type FasePedido = 'pronto' | 'transporte' | 'finalizado' | 'cancelado' | 'andamento'
 
 function nomeSituacao(cod: string): string {
@@ -11888,6 +11888,7 @@ function lerPedidoSite(r: unknown): PedidoSite | null {
     freteTipo: typeof o.frete_tipo === 'string' ? o.frete_tipo : '',
     rastreio: typeof o.frete_rastreio === 'string' ? o.frete_rastreio : '',
     codigos,
+    arte: itens.map((i) => String((i as Record<string, unknown> | null)?.arte_status ?? '?')),
     data: Date.parse(`${String(o.data ?? '').replace(' ', 'T')}-03:00`) || 0,
   }
 }
@@ -12115,16 +12116,16 @@ function conversaDoTelefone(bruto: string): { chatId: string; ultimaDele: number
   return tel && de ? { chatId: chatKey(tel, de), ultimaDele: 0 } : null
 }
 
-async function avisarPedido(p: PedidoSite, tipo: TipoAviso | 'lembrete'): Promise<boolean> {
-  const rotulo = `Pedido nº ${p.id} · ${tipo === 'pronto' ? 'pronto para retirada' : tipo === 'lembrete' ? 'lembrete de retirada' : 'saiu para entrega'}`
-  if (tipo !== 'lembrete' && !sophiaAvisa(tipo, p.freteTipo)) {
+async function avisarPedido(p: PedidoSite, tipo: TipoAviso | 'lembrete' | 'pagamento'): Promise<boolean> {
+  const rotulo = `Pedido nº ${p.id} · ${tipo === 'pronto' ? 'pronto para retirada' : tipo === 'lembrete' ? 'lembrete de retirada' : tipo === 'pagamento' ? 'lembrete de pagamento' : 'saiu para entrega'}`
+  if (tipo !== 'lembrete' && tipo !== 'pagamento' && !sophiaAvisa(tipo, p.freteTipo)) {
     console.log(`pedidos: ${rotulo} — envio por ${p.freteTipo || '?'}, sem aviso da Sophia (a Frenet avisa)`)
     return false
   }
   const cliente = await clienteDoSite(p.cliente)
   const conversa = cliente?.telefone ? conversaDoTelefone(cliente.telefone) : null
   const nome = (conversa && nomeDoCliente(conversa.chatId)) || cliente?.nome
-  const { texto, modelo } = tipo === 'lembrete' ? textoLembrete(p.id, nome) : textoAvisoPedido(tipo, p.id, nome, p.freteTipo, p.rastreio)
+  const { texto, modelo } = tipo === 'lembrete' ? textoLembrete(p.id, nome) : tipo === 'pagamento' ? textoPagamento(p.id, nome) : textoAvisoPedido(tipo, p.id, nome, p.freteTipo, p.rastreio)
   if (AVISOS_PEDIDO !== 'ligado') {
     const de = [...NUMEROS_ATIVOS].find((n) => !NUMEROS_SEM_RESUMO.has(n))
     if (EQUIPE_WHATSAPP && de) await enviarDirectSend(chatKey(EQUIPE_WHATSAPP, de), texto, modelo, `teste · ${rotulo}`, false)
@@ -12211,6 +12212,7 @@ let rastreiosContados = false
 function contarRastreios(lista: PedidoSite[]): void {
   if (rastreiosContados) return
   rastreiosContados = true
+  console.log(`arte: ${lista.slice(0, 30).map((p) => `nº ${p.id} [${p.codigos.join(',')}] arte ${p.arte.join(',')}`).join(' · ')}`)
   const por = new Map<string, { total: number; enviados: number; comCodigo: number }>()
   for (const p of lista) {
     const k = p.freteTipo.trim() || '(vazio)'
@@ -12318,7 +12320,7 @@ function anotarSituacoes(lista: PedidoSite[]): void {
   for (const p of lista) {
     const grupo = grupoDoPedido(p.codigos, fasePedido(p))
     const a = antes[p.id]
-    agora[p.id] = a && a.grupo === grupo ? a : { grupo, desde: a || !primeira ? Date.now() : p.data || Date.now(), visto: !!a }
+    agora[p.id] = a && a.grupo === grupo ? a : { grupo, desde: a || !primeira ? Date.now() : p.data || Date.now(), visto: !!a || !primeira }
   }
   resumoPedidos.pedidos = agora
   salvarResumo()
@@ -12335,16 +12337,22 @@ async function enviarResumo(): Promise<boolean> {
   }
   const [, mes, dd] = partesBrasilia().dia.split('-')
   console.log(`resumo: ${g.aprovacao.length} aguardando aprovação, ${g.producao.length} em produção, ${g.pronto.length} prontos`)
-  return (await enviarDirectSend(chatKey(EQUIPE_WHATSAPP, de), textoResumo(`${dd}/${mes}`, g), 'qg_resumo_diario', 'resumo diário', false)).ok
+  return (await enviarDirectSend(chatKey(EQUIPE_WHATSAPP, de), textoResumo(`${dd}/${mes}`, g), 'qg_resumo_diario_v2', 'resumo diário', false)).ok
 }
-async function lembrarRetiradas(lista: PedidoSite[]): Promise<void> {
+// Uma vez por pedido: retirada com 3 dias úteis, pagamento com 2. Pagamento só de
+// pedido dos últimos 15 dias: cobrar pedido velho e abandonado incomoda à toa.
+async function lembrarClientes(lista: PedidoSite[]): Promise<void> {
   if (!AVISOS_PEDIDO) return
   for (const p of lista) {
     const e = resumoPedidos.pedidos[p.id]
-    if (!e || e.grupo !== 'pronto' || !e.visto || e.lembrado || diasUteis(e.desde, Date.now(), diaUtil) < 3) continue
+    if (!e || !e.visto || e.lembrado) continue
+    const dias = diasUteis(e.desde, Date.now(), diaUtil)
+    const retirada = e.grupo === 'pronto' && dias >= 3
+    const pagamento = e.grupo === 'aprovacao' && dias >= 2 && Date.now() - p.data < 15 * 24 * 60 * 60 * 1000
+    if (!retirada && !pagamento) continue
     e.lembrado = Date.now()
     if (!salvarResumo()) return
-    await avisarPedido(p, 'lembrete')
+    await avisarPedido(p, retirada ? 'lembrete' : 'pagamento')
   }
 }
 let resumindo = false
@@ -12362,7 +12370,7 @@ async function rotinaDaManha(): Promise<void> {
     if (hora) resumoPedidos.dia = dia
     if (!salvarResumo()) return
     await enviarResumo()
-    if (hora) await lembrarRetiradas(lista)
+    if (hora) await lembrarClientes(lista)
   } catch (err) {
     console.error('resumo: falhou:', (err as Error).message)
   } finally {

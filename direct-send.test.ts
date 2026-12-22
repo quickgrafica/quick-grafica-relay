@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { avisosJaPassados, grupoDoPedido, textoResumo, textoLembrete, diasUteis, codigoCorreios, linhaRastreio, sophiaAvisa, mesmoNumeroBR, perguntaDeSituacao, resumoSituacao, nomeEntrega, corpoDirectSend, textoAvisoPedido, telefoneBR, falhasDeEnvio, lerRestricao, bloqueioPorErro } from './direct-send.js'
+import { avisosJaPassados, textoPagamento, grupoDoPedido, textoResumo, textoLembrete, diasUteis, codigoCorreios, linhaRastreio, sophiaAvisa, mesmoNumeroBR, perguntaDeSituacao, resumoSituacao, nomeEntrega, corpoDirectSend, textoAvisoPedido, telefoneBR, falhasDeEnvio, lerRestricao, bloqueioPorErro } from './direct-send.js'
 
 const AGORA = Date.UTC(2027, 0, 4, 12)
 const DIA = 86_400_000
@@ -137,7 +137,7 @@ test('grupo do pedido no resumo', () => {
   assert.equal(grupoDoPedido(['17', '7'], 'andamento'), 'aprovacao')
   assert.equal(grupoDoPedido(['5', '7'], 'pronto'), 'pronto')
   assert.equal(grupoDoPedido(['11'], 'finalizado'), '')
-  assert.equal(grupoDoPedido(['0'], 'andamento'), '')
+  assert.equal(grupoDoPedido(['0'], 'andamento'), 'aprovacao')
 })
 test('dias úteis: não conta fim de semana nem recesso', () => {
   const util = (d: Date) => ![0, 6].includes(d.getUTCDay())
@@ -158,4 +158,10 @@ test('lembrete de retirada', () => {
   assert.match(textoLembrete('7192', 'ANA').texto, /^Oi, Ana! .*nº 7192/)
   assert.equal(textoLembrete('7192', 'ANA').modelo, 'qg_lembrete_retirada')
   assert.equal(textoLembrete('7192').modelo, undefined)
+})
+test('lembrete de pagamento', () => {
+  const x = textoPagamento('14599', 'ANA')
+  assert.match(x.texto, /^Oi, Ana! .*pagamento do seu pedido nº 14599.*comprovante/)
+  assert.equal(x.modelo, 'qg_pagamento_pendente')
+  assert.equal(textoPagamento('1').modelo, undefined)
 })

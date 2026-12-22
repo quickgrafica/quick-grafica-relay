@@ -30,3 +30,4 @@ Aprovado pelo dono em 22/12/2026.
 ## Resumo diário e lembrete de retirada (22/12)
 - Dia útil, a partir das 8h30: um resumo no número da equipe com aprovação (mais de 1 dia útil), produção/envio e prontos sem retirada (3 dias úteis ou mais). `RESUMO_DIARIO=0` desliga.
 - Lembrete ao cliente: uma vez, 3 dias úteis depois de a Sophia ver o pedido ficar pronto. Segue o modo de `AVISOS_PEDIDO`.
+- Lembrete de pagamento: códigos 0 e 17 (os dois são pagamento pendente), uma vez, com 2 dias úteis, só pedido dos últimos 15 dias. Segue `AVISOS_PEDIDO`.
