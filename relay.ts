@@ -11778,6 +11778,8 @@ const SITUACOES_PEDIDO: Record<string, string> = {
   '10': 'Em transporte',
   '11': 'Entregue',
   '13': 'Rejeitado',
+  // 22/12, conferido pelo dono no pedido 14599.
+  '17': 'Pedido realizado, aguardando aprovação',
 }
 // 22/12: avisos "pronto para retirada" e "saiu para entrega" por Direct Send.
 // AVISOS_PEDIDO no Railway: vazio = desligado; "teste" = o aviso vai só para o
