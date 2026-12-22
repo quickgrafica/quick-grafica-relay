@@ -12172,12 +12172,33 @@ function salvarAvisosPedidos(): void {
   }
 }
 
+// Uma vez por início: em quantos pedidos enviados o código de rastreio está
+// preenchido no site, por forma de entrega. Só contagem e forma de entrega.
+let rastreiosContados = false
+function contarRastreios(lista: PedidoSite[]): void {
+  if (rastreiosContados) return
+  rastreiosContados = true
+  const por = new Map<string, { total: number; enviados: number; comCodigo: number }>()
+  for (const p of lista) {
+    const k = p.freteTipo.trim() || '(vazio)'
+    const c = por.get(k) ?? { total: 0, enviados: 0, comCodigo: 0 }
+    c.total++
+    if (p.codigos.some((x) => x === '10' || x === '11')) c.enviados++
+    if (p.rastreio.trim()) c.comCodigo++
+    por.set(k, c)
+  }
+  console.log(`rastreio: ${[...por].sort((a, b) => b[1].total - a[1].total).map(([k, c]) => `${k}: ${c.total} pedidos, ${c.enviados} enviados/entregues, ${c.comCodigo} com código`).join(' · ')}`)
+  const formatos = [...new Set(lista.map((p) => p.rastreio.trim()).filter(Boolean).map((r) => (/^https?:/i.test(r) ? 'link' : r.replace(/[A-Za-z]/g, 'A').replace(/\d/g, '9'))))].slice(0, 8)
+  console.log(`rastreio: formatos ${formatos.join(' | ') || 'nenhum'}`)
+}
+
 let verificandoPedidos = false
 async function verificarPedidos(): Promise<void> {
   if (!AVISOS_PEDIDO || verificandoPedidos || !raizApiSite()) return
   verificandoPedidos = true
   try {
     const lista = await pedidosRecentes()
+    contarRastreios(lista)
     // Ligar, trocar de modo ou voltar depois de um mês parado grava um novo
     // ponto de partida: o que mudou antes não vira um monte de avisos velhos.
     const primeiraVez =
