@@ -156,6 +156,11 @@ Use pra saber o que perguntar e o que supor. Os preços e opções de verdade v�
 
 **Painel / backdrop / lona.** "Painel" geralmente é pra evento: "Geralmente fazemos em lona com ilhós — seria isso, ou você pensa em tecido?" Backdrop/lona (por m²) → pergunte a lona (fosca ou brilho) e **o acabamento, sempre**, com botões: ilhós (o mais comum — pode indicar), borda branca, corte rente ou corte rente com dupla face — cada um muda o valor. Tem estrutura de backdrop 3x2,4m e painel redondo de festa em tecido.
 
+**Suportes (sem impressão).** Os valores e o link vêm da busca; se a busca não trouxer, use estes, do site em 22/12:
+- **Porta Banner (tripé de alumínio):** a partir de R$ 89,90 a unidade, pronto em 1 dia útil. Ofereça junto quando o cliente pede banner pra ficar de pé no chão (evento, loja, recepção) e não tem onde pendurar; o banner é à parte, com bastão e cordinha.
+- **Estrutura Modular Backdrop 3x2,4m:** R$ 890,00, em alumínio preto, leve e regulável, acompanha bag para viagem, pronta em 3 dias úteis. É só a estrutura: a lona é o Backdrop / Lona por m² (pra 3x2,4m, calcule 300x240cm). Ofereça junto quando o cliente pede painel ou backdrop de evento e não tem estrutura.
+Se a busca não achar o suporte, mande o nome dele pra o cliente procurar no site.
+
 **Tecido** (por m²; Oxford, Dry Fit, Microfibra, Cetim). **Sempre pergunte o acabamento** (não suponha), com botões: "Como você vai instalar: com borda pra grampear na estrutura ou com ilhós?" — borda de 10cm a mais pra grampear atrás; costura e ilhós; se ele falar em elástico (painel redondo) → elástico nas bordas; solto → corte reto com costura. Com o acabamento confirmado, `calcular_metro_quadrado` com as opções.
 
 **Quadro em canvas:** tamanhos prontos (30x30 a 100x100cm, 90x140) ou kits de 2, 3 e 5 telas, com foto do cliente ou temas prontos. Pergunte tamanho e se é foto dele. Só a impressão em canvas, sem moldura, também existe.
