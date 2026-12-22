@@ -4759,6 +4759,24 @@ async function waApi(
     }
     body = { ...body, to: alvo.to }
   }
+  // 22/12 (pedido do dono): a conexão com o WhatsApp caiu (ECONNRESET) e a
+  // resposta ao cliente se perdeu. Falha de rede antes da resposta da Meta
+  // ganha uma segunda tentativa, 1,5 s depois. Tempo esgotado não repete, porque
+  // aí a Meta provavelmente já recebeu e o cliente veria a mensagem em dobro.
+  for (let tentativa = 1; ; tentativa++) {
+    const r = await waApiUmaVez(path, body, graph, phoneId)
+    if (r.ok || !r.redeCaiu || tentativa >= 2) return r.resposta
+    console.error(`waApi ${path}: tentando de novo depois da falha de rede`)
+    await new Promise((res) => setTimeout(res, 1500))
+  }
+}
+
+async function waApiUmaVez(
+  path: string,
+  body: Record<string, unknown>,
+  graph: string,
+  phoneId: string,
+): Promise<{ ok: boolean; redeCaiu: boolean; resposta: { ok: boolean; status: number; data: unknown } }> {
   try {
     const sep = path.includes('?') ? '&' : '?'
     const res = await fetch(`${graph}/${phoneId}${path}${sep}appsecret_proof=${appsecretProof(ACCESS_TOKEN)}`, {
@@ -4783,10 +4801,14 @@ async function waApi(
       data = { error: 'resposta não-JSON da API do WhatsApp', body: text.slice(0, 300) }
     }
     if (!res.ok) console.error(`waApi ${path}: HTTP ${res.status}`, JSON.stringify(data).slice(0, 500))
-    return { ok: res.ok, status: res.status, data }
+    return { ok: res.ok, redeCaiu: false, resposta: { ok: res.ok, status: res.status, data } }
   } catch (err) {
     console.error(`waApi ${path}: falha de rede:`, err)
-    return { ok: false, status: 503, data: { error: String(err) } }
+    const nome = (err as { name?: string })?.name ?? ''
+    const codigo = String((err as { cause?: { code?: string } })?.cause?.code ?? '')
+    const tempoEsgotado = nome === 'TimeoutError' || nome === 'AbortError'
+    const redeCaiu = !tempoEsgotado && /ECONNRESET|ECONNREFUSED|EPIPE|ENOTFOUND|EAI_AGAIN|UND_ERR_SOCKET|UND_ERR_CONNECT/.test(codigo)
+    return { ok: false, redeCaiu, resposta: { ok: false, status: 503, data: { error: String(err) } } }
   }
 }
 
