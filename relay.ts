@@ -4,7 +4,7 @@ import { serve } from '@hono/node-server'
 import { createHmac, createHash, timingSafeEqual } from 'node:crypto'
 import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from 'node:fs'
 import Anthropic from '@anthropic-ai/sdk'
-import { avisosJaPassados, bloqueioPorErro, corpoDirectSend, falhasDeEnvio, lerRestricao, telefoneBR, textoAvisoPedido, type TipoAviso } from './direct-send.js'
+import { avisosJaPassados, bloqueioPorErro, corpoDirectSend, falhasDeEnvio, lerRestricao, mesmoNumeroBR, nomeEntrega, perguntaDeSituacao, resumoSituacao, telefoneBR, textoAvisoPedido, type TipoAviso } from './direct-send.js'
 
 // Load .env — real env wins.
 try {
@@ -6652,6 +6652,7 @@ async function handleWizardTap(chatId: string, id: string, replyTo?: string, pus
     }
     if (id === 'wiz|acompanhar') {
       logMessage({ direction: 'in', chatId, text: '📦 Cliente tocou em "Acompanhar pedido"', timestamp: Date.now() })
+      if (consultaLiberada(chatId) && (await responderSituacao(chatId, '', replyTo))) return
       acompanhandoPedido.set(chatId, Date.now())
       await sendText(chatId, 'Claro! Me passa o número do pedido, que eu já vejo como ele está. 🙂', replyTo)
       return
@@ -9368,6 +9369,22 @@ async function handleWithAIInterno(
     if (!buttons.ok) await sendText(chatId, 'Posso fechar o pedido? É só me confirmar. 🙂')
     return
   }
+  // 22/12: "meu pedido está pronto?", "cadê meu material?", "tem rastreio?" —
+  // respondido com a situação do site, sem chamar a IA. No meio de um
+  // orçamento, "meu pedido" é o que está sendo montado: segue com a Sophia.
+  const montando = Math.max(pendingOrder.get(chatId)?.at ?? 0, itensDoPedido.get(chatId)?.at ?? 0)
+  if (
+    consultaLiberada(chatId) && !acompanhandoPedido.has(chatId) && !temMidiaPendente(chatId) &&
+    Date.now() - montando > 60 * 60 * 1000 && perguntaDeSituacao(userText)
+  ) {
+    if (await responderSituacao(chatId, userText)) return
+    acompanhandoPedido.set(chatId, Date.now())
+    if (!/\b\d{3,8}\b/.test(userText)) {
+      await sendText(chatId, 'Não achei um pedido recente com este WhatsApp. Me passa o número do pedido, que eu vejo pra você? 🙂')
+      return
+    }
+    // Número que não é deste WhatsApp: segue abaixo, para a equipe conferir.
+  }
   // 13/12: the answer to "Acompanhar pedido" goes to the team, no model call.
   {
     const desde = acompanhandoPedido.get(chatId)
@@ -9375,7 +9392,7 @@ async function handleWithAIInterno(
       acompanhandoPedido.delete(chatId)
       if (Date.now() - desde < 30 * 60 * 1000 && !temMidiaPendente(chatId)) {
         // 14/12: the status comes from the site when the order is this chat's.
-        if (await responderAcompanhamento(chatId, userText)) return
+        if (consultaLiberada(chatId) && /\d{3,8}/.test(userText) && (await responderSituacao(chatId, userText))) return
         const antes = linkAtendenteEm.get(chatId) ?? 0
         await avisarEquipe(chatId, pushName, `📦 Acompanhar pedido: ${userText.trim().slice(0, 100)}`, 'acompanhar')
         if ((linkAtendenteEm.get(chatId) ?? 0) === antes) {
@@ -11786,10 +11803,19 @@ const SITUACOES_PEDIDO: Record<string, string> = {
 // número da equipe; "ligado" = vai para o cliente.
 const AVISOS_PEDIDO = ((v) => (v === 'teste' || v === 'ligado' ? v : ''))(env('AVISOS_PEDIDO').toLowerCase())
 if (env('AVISOS_PEDIDO') && !AVISOS_PEDIDO) console.error('AVISOS_PEDIDO inválido (use "teste" ou "ligado") — avisos desligados')
-// 14/12: consulta de pedidos no site em espera, a pedido do dono. Com false,
-// "Acompanhar pedido" volta a passar o número para a equipe e a checagem
-// de hora em hora não roda.
-const CONSULTA_PEDIDOS_SITE = false
+// 22/12: a Sophia responde "meu pedido está pronto?" com a situação do site.
+// CONSULTA_PEDIDOS no Railway: vazio = desligado (vai para a equipe, como
+// antes); "teste" = só para os telefones de PEDIDOS_TESTADORES, que podem
+// consultar qualquer número de pedido; "ligado" = todos, cada um só o seu.
+const CONSULTA_PEDIDOS = ((v) => (v === 'teste' || v === 'ligado' ? v : ''))(env('CONSULTA_PEDIDOS').toLowerCase())
+const PEDIDOS_TESTADORES = env('PEDIDOS_TESTADORES').split(/[\s,;]+/).filter(Boolean)
+if (CONSULTA_PEDIDOS) console.log(`pedidos: consulta pelo cliente em modo ${CONSULTA_PEDIDOS}${CONSULTA_PEDIDOS === 'teste' ? ` (${PEDIDOS_TESTADORES.length} telefone(s) de teste)` : ''}`)
+function testadorDePedidos(chatId: string): boolean {
+  return PEDIDOS_TESTADORES.some((t) => mesmoNumeroBR(t, splitChat(chatId).to))
+}
+function consultaLiberada(chatId: string): boolean {
+  return CONSULTA_PEDIDOS === 'ligado' || (CONSULTA_PEDIDOS === 'teste' && testadorDePedidos(chatId))
+}
 const SIT_PRONTO = new Set(['5'])
 const SIT_TRANSPORTE = new Set(['10'])
 const SIT_FINALIZADO = new Set(['6', '11'])
@@ -11905,50 +11931,38 @@ async function pedidoPorNumero(num: string): Promise<PedidoSite | null> {
   return p?.id === num ? p : null
 }
 
-// Customer phone, to check that an order belongs to who is asking and to know
-// where a notice would go. The endpoint isn't documented: a few are tried once
-// and the one that answers is kept. Only field names are logged.
-let caminhoClientes: string | null | undefined
-async function telefoneDoCliente(clienteId: string): Promise<string | null> {
-  return (await clienteDoSite(clienteId))?.telefone ?? null
-}
-async function clienteDoSite(clienteId: string): Promise<{ telefone: string | null; nome?: string } | null> {
-  if (!clienteId || caminhoClientes === null) return null
-  const tentativas = caminhoClientes ? [caminhoClientes] : ['/cliente/{id}', '/clientes/{id}', '/clientes?id={id}']
-  for (const modelo of tentativas) {
-    try {
-      const r = await getApiSite(modelo.replace('{id}', encodeURIComponent(clienteId)))
-      const dd = r.data as Record<string, unknown> | null
-      const reg = dd && typeof dd === 'object' && 'registros' in dd ? (Array.isArray(dd.registros) ? dd.registros[0] : dd.registros) : dd
-      if (r.status !== 200 || !reg || typeof reg !== 'object') {
-        if (caminhoClientes === undefined) console.log(`clientes-api: ${modelo} → HTTP ${r.status}`)
-        continue
-      }
-      const o = reg as Record<string, unknown>
-      // Um caminho que ignora o id devolve outro cliente: o aviso iria para a
-      // pessoa errada. Só vale o cadastro com o mesmo id do pedido.
-      if (String(o.id ?? '') !== String(clienteId)) {
-        console.log(`clientes-api: ${modelo} → devolveu outro cadastro, ignorado`)
-        continue
-      }
-      if (caminhoClientes === undefined) console.log(`clientes-api: ${modelo} → HTTP 200, campos: ${Object.keys(o).join(',').slice(0, 500)}`)
-      caminhoClientes = modelo
+// Cadastro do cliente do pedido: para conferir de quem é o pedido e para onde
+// vai o aviso. Só nomes de campos vão para o log. Fica na memória por um dia.
+interface ClienteSite { telefones: string[]; telefone: string | null; nome?: string }
+const clientesSite = new Map<string, { at: number; c: ClienteSite | null }>()
+let camposClienteLogados = false
+async function clienteDoSite(clienteId: string): Promise<ClienteSite | null> {
+  if (!clienteId) return null
+  const guardado = clientesSite.get(clienteId)
+  if (guardado && Date.now() - guardado.at < 24 * 60 * 60 * 1000) return guardado.c
+  try {
+    const r = await getApiSite(`/cliente/${encodeURIComponent(clienteId)}`)
+    if (r.status !== 200) throw new Error(`HTTP ${r.status}`)
+    const regs = (r.data as { registros?: unknown } | null)?.registros
+    const o = (Array.isArray(regs) ? regs[0] : regs) as Record<string, unknown> | undefined
+    let c: ClienteSite | null = null
+    // Só vale o cadastro com o mesmo id do pedido: outro seria a pessoa errada.
+    if (o && typeof o === 'object' && String(o.id ?? '') === String(clienteId)) {
+      if (!camposClienteLogados) console.log(`clientes-api: campos: ${Object.keys(o).join(',').slice(0, 500)}`)
+      camposClienteLogados = true
       // Cadastro de empresa: "Oi, Comercial!" não é nome de gente.
-      const empresa = Object.entries(o).some(([k, v]) => /cnpj/i.test(k) && String(v ?? '').replace(/\D/g, '').length === 14)
+      const empresa = String(o.cnpj ?? '').replace(/\D/g, '').length === 14
       const nome = !empresa && typeof o.nome === 'string' ? primeiroNome(o.nome) || undefined : undefined
-      const chaves = Object.keys(o).filter((k) => /cel|whats|fone|telefone|tel\b|phone/i.test(k))
-      chaves.sort((x, y) => Number(/cel|whats/i.test(y)) - Number(/cel|whats/i.test(x)))
-      for (const k of chaves) {
-        const dig = String(o[k] ?? '').replace(/\D/g, '')
-        if (dig.length >= 10) return { telefone: dig, nome }
-      }
-      return { telefone: null, nome }
-    } catch (err) {
-      console.log(`clientes-api: ${modelo} → falhou: ${(err as Error).message}`)
+      const telefones = [o.celular, o.telefone].map((t) => String(t ?? '').replace(/\D/g, '')).filter((t) => t.length >= 10)
+      c = { telefones, telefone: telefones.find((t) => telefoneBR(t)) ?? telefones[0] ?? null, nome }
     }
+    if (clientesSite.size > 2000) clientesSite.clear()
+    clientesSite.set(clienteId, { at: Date.now(), c })
+    return c
+  } catch (err) {
+    console.error('clientes-api: não consegui ler o cadastro:', (err as Error).message)
+    return null
   }
-  if (caminhoClientes === undefined) caminhoClientes = null
-  return null
 }
 function mesmoTelefone(a: string, b: string): boolean {
   const x = a.replace(/\D/g, '').slice(-8)
@@ -12092,7 +12106,7 @@ async function avisarPedido(p: PedidoSite, tipo: TipoAviso): Promise<void> {
   const cliente = await clienteDoSite(p.cliente)
   const conversa = cliente?.telefone ? conversaDoTelefone(cliente.telefone) : null
   const nome = (conversa && nomeDoCliente(conversa.chatId)) || cliente?.nome
-  const { texto, modelo } = textoAvisoPedido(tipo, p.id, nome, p.freteTipo)
+  const { texto, modelo } = textoAvisoPedido(tipo, p.id, nome, p.freteTipo, p.rastreio)
   if (AVISOS_PEDIDO !== 'ligado') {
     const de = [...NUMEROS_ATIVOS].find((n) => !NUMEROS_SEM_RESUMO.has(n))
     if (EQUIPE_WHATSAPP && de) await enviarDirectSend(chatKey(EQUIPE_WHATSAPP, de), texto, modelo, `teste · ${rotulo}`, false)
@@ -12253,39 +12267,81 @@ function horaDeVerificarPedidos(agora = new Date()): boolean {
   return diaUtil(agora) && minutos >= 8 * 60 + 30 && minutos < 18 * 60 + 30
 }
 
-// "Acompanhar pedido": the customer sends the order number. The status is told
-// only when the order's customer phone is this same WhatsApp; anything else
-// goes to the team, without saying whether the number exists.
-async function responderAcompanhamento(chatId: string, texto: string): Promise<boolean> {
-  if (!CONSULTA_PEDIDOS_SITE) return false
-  const num = texto.match(/\b(\d{3,8})\b/)?.[1]
-  if (!num || !raizApiSite()) return false
+// ── "Meu pedido está pronto?" (22/12) ──────────────────────────────────────
+// Só responde sobre pedido cujo cadastro tem este mesmo WhatsApp (DDD e
+// número). Qualquer outro caso vai para a equipe, sem dizer se o número existe.
+async function pedidoDoCliente(p: PedidoSite, chatId: string): Promise<boolean> {
+  if (CONSULTA_PEDIDOS === 'teste' && testadorDePedidos(chatId)) return true
+  const c = await clienteDoSite(p.cliente)
+  return !!c?.telefones.some((t) => mesmoNumeroBR(t, splitChat(chatId).to))
+}
+let recentesGuardados: { at: number; lista: PedidoSite[] } | undefined
+// A API não busca por telefone: lê o cadastro dos clientes dos 150 pedidos mais
+// novos (guardado por um dia) e fica com os deste WhatsApp.
+async function pedidosDesteWhatsApp(chatId: string): Promise<PedidoSite[]> {
+  if (!recentesGuardados || Date.now() - recentesGuardados.at > 2 * 60 * 1000) recentesGuardados = { at: Date.now(), lista: await pedidosRecentes() }
+  const { lista } = recentesGuardados
+  const ids = [...new Set(lista.map((p) => p.cliente))]
+  const meus = new Set<string>()
+  const { to } = splitChat(chatId)
+  const fila = [...ids]
+  await Promise.all(
+    Array.from({ length: 6 }, async () => {
+      for (let id = fila.shift(); id !== undefined; id = fila.shift()) {
+        const c = await clienteDoSite(id)
+        if (c?.telefones.some((t) => mesmoNumeroBR(t, to))) meus.add(id)
+      }
+    }),
+  )
+  const deles = lista.filter((p) => meus.has(p.cliente))
+  const abertos = deles.filter((p) => !['finalizado', 'cancelado'].includes(fasePedido(p)))
+  return abertos.length ? abertos.slice(0, 3) : deles.slice(0, 1)
+}
+async function pedidoPeloNumero(num: string, chatId: string): Promise<PedidoSite | null> {
+  const p = await pedidoPorNumero(num)
+  if (p && (await pedidoDoCliente(p, chatId))) return p
+  // O painel mostra dois números, "N° 22724" (item) e "Pedido: #14557".
+  const r = await getApiSite(`/pedidos/item/${num}`)
+  const regs = (r.data as { registros?: Array<{ pedido?: unknown }> } | null)?.registros
+  const doItem = r.status === 200 && Array.isArray(regs) ? String(regs[0]?.pedido ?? '') : ''
+  if (!/^\d+$/.test(doItem) || doItem === num) return null
+  const q = await pedidoPorNumero(doItem)
+  return q && (await pedidoDoCliente(q, chatId)) ? q : null
+}
+function textoSituacao(p: PedidoSite): string {
+  const fase = fasePedido(p)
+  const linhas = [`📦 *Pedido nº ${p.id}*`, resumoSituacao(p.codigos.filter((c) => p.codigos.length === 1 || !SIT_CANCELADO.has(c) || fase === 'cancelado').map(nomeSituacao))]
+  const por = nomeEntrega(p.freteTipo)
+  if (fase === 'pronto')
+    linhas.push(emRecesso() ? `Estamos em recesso: a retirada volta ${proximaAbertura()}.` : 'Já pode retirar, de segunda a sexta, das 8h30 às 18h30.')
+  else if (fase === 'transporte') linhas.push(`Saiu para entrega${por ? ` por ${por}` : ''}.`)
+  else if (fase === 'andamento' && emRecesso()) linhas.push(`Estamos em recesso: a produção volta ${proximaAbertura().replace(/ às .*/, '')}.`)
+  if (p.rastreio.trim() && (fase === 'transporte' || fase === 'finalizado')) linhas.push(`Código de rastreio: ${p.rastreio.trim()}`)
+  return linhas.join('\n')
+}
+async function responderSituacao(chatId: string, texto: string, replyTo?: string): Promise<boolean> {
+  const quem = `#${codigoDaConversa(chatId)}`
   try {
-    const p = await pedidoPorNumero(num)
-    if (!p) {
-      console.log(`pedidos: consulta do nº ${num} — não achado (chatId=${chatId})`)
+    if (!raizApiSite()) return false
+    const num = texto.match(/\b(\d{3,8})\b/)?.[1]
+    const achados = num ? [await pedidoPeloNumero(num, chatId)].filter((p): p is PedidoSite => !!p) : await pedidosDesteWhatsApp(chatId)
+    // Situação que ainda não tem nome aqui: quem responde é a equipe.
+    const prontos = achados.filter((p) => p.codigos.length && p.codigos.every((c) => c in SITUACOES_PEDIDO))
+    if (!prontos.length) {
+      console.log(`pedidos: ${quem} perguntou${num ? ` do nº ${num}` : ''} — ${achados.length ? 'situação sem nome cadastrado' : 'nenhum pedido deste WhatsApp'}`)
       return false
     }
-    const tel = await telefoneDoCliente(p.cliente)
-    if (!tel || !mesmoTelefone(tel, splitChat(chatId).to)) {
-      console.log(`pedidos: consulta do nº ${num} — telefone ${tel ? 'diferente' : 'não achado'}, vai pra equipe (chatId=${chatId})`)
-      return false
-    }
-    const desconhecidos = [...new Set(p.codigos.filter((c) => !(c in SITUACOES_PEDIDO)))]
-    if (!p.codigos.length || desconhecidos.length) {
-      console.log(`pedidos: consulta do nº ${num} — situação ainda não mapeada (${desconhecidos.join(',') || 'sem itens'}), vai pra equipe (chatId=${chatId})`)
-      return false
-    }
-    const fase = fasePedido(p)
-    let msg = `Achei! Seu pedido nº ${p.id} está assim: *${situacaoLegivel(p)}*.`
-    if (fase === 'pronto') msg += '\n\nJá pode retirar, de segunda a sexta, das 8h30 às 18h30. 🙂'
-    else if (fase === 'transporte') msg += `\n\nEle saiu pra entrega${p.freteTipo ? ` por ${p.freteTipo}` : ''}.${p.rastreio ? `\nCódigo de rastreio: ${p.rastreio}` : ''}`
-    else if (fase === 'andamento') msg += '\n\nAssim que ficar pronto, a gente te avisa por aqui. 🙂'
-    const r = await sendText(chatId, msg)
-    console.log(`pedidos: consulta do nº ${num} respondida pela Sophia (chatId=${chatId})`)
+    const nome = nomeDoCliente(chatId)
+    const r = await sendButtons(
+      chatId,
+      `Achei${nome ? `, ${nome}` : ''}! 🙂\n\n${prontos.map(textoSituacao).join('\n\n')}`,
+      [{ id: 'wiz|human', title: 'Falar com atendente' }],
+      replyTo,
+    )
+    console.log(`pedidos: ${quem} perguntou — respondido com ${prontos.map((p) => `nº ${p.id}`).join(', ')}`)
     return r.ok
   } catch (err) {
-    console.error('pedidos: consulta falhou:', (err as Error).message)
+    console.error(`pedidos: consulta de ${quem} falhou:`, (err as Error).message)
     return false
   }
 }

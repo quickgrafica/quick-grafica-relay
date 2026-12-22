@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { avisosJaPassados, nomeEntrega, corpoDirectSend, textoAvisoPedido, telefoneBR, falhasDeEnvio, lerRestricao, bloqueioPorErro } from './direct-send.js'
+import { avisosJaPassados, mesmoNumeroBR, perguntaDeSituacao, resumoSituacao, nomeEntrega, corpoDirectSend, textoAvisoPedido, telefoneBR, falhasDeEnvio, lerRestricao, bloqueioPorErro } from './direct-send.js'
 
 const AGORA = Date.UTC(2027, 0, 4, 12)
 const DIA = 86_400_000
@@ -83,4 +83,29 @@ test('entrega: nome que o cliente entende, ou nenhum', () => {
   assert.equal(nomeEntrega('Motoboy'), 'motoboy')
   for (const x of ['Frete Grátis', 'Frete Personalizado', 'Retirada - Escritório', 'Shopping Oiapoque BH', '', undefined]) assert.equal(nomeEntrega(x), '')
   assert.match(textoAvisoPedido('transporte', '1', 'Ana', 'Frete Grátis').texto, /saiu para entrega\. /)
+})
+test('rastreio no aviso de entrega', () => {
+  const a = textoAvisoPedido('transporte', '7178', 'Ana', 'Correios - SEDEX', ' AA123456789BR ')
+  assert.match(a.texto, /saiu para entrega por Correios \(SEDEX\)\. O código de rastreio é AA123456789BR\. Qualquer/)
+  assert.equal(a.modelo, 'qg_pedido_entrega_rastreio')
+})
+test('mesmo número: DDD conta, nono dígito não', () => {
+  assert.equal(mesmoNumeroBR('(31) 99999-1111', '553199991111'), true)
+  assert.equal(mesmoNumeroBR('3133330000', '553133330000'), true)
+  assert.equal(mesmoNumeroBR('(11) 99999-1111', '553199991111'), false)
+  assert.equal(mesmoNumeroBR('99999-1111', '553199991111'), false)
+  assert.equal(mesmoNumeroBR('', ''), false)
+})
+test('pergunta de situação do pedido', () => {
+  for (const t of ['Oi, meu pedido já está pronto?', 'cadê meu pedido', 'Qual o status do meu serviço?', 'bom dia! meu material ficou pronto?',
+    'já foi enviado?', 'tem o código de rastreio?', 'como está meu pedido 14557', 'Meus cartões já chegaram?', 'posso buscar meu pedido?', 'quero acompanhar meu pedido',
+    'Gostaria de saber sobre o andamento do pedido 14557', 'Status 14557', 'qual o status do 14557?']) assert.equal(perguntaDeSituacao(t), true, t)
+  for (const t of ['Quero fazer um pedido', 'quanto tempo demora pra ficar pronto?', 'qual o prazo do pedido?', 'meu pedido veio errado', 'meu pedido está atrasado, que absurdo',
+    'quero cancelar meu pedido', 'quanto fica 1000 cartões?', 'a arte já está pronta', 'minha arte já está pronta', 'fechar meu pedido', 'pode enviar pra minha casa?', 'oi',
+    'quero cartão de visita com rastreio de lote']) assert.equal(perguntaDeSituacao(t), false, t)
+})
+test('resumo da situação por item', () => {
+  assert.equal(resumoSituacao(['Em produção']), 'Em produção')
+  assert.equal(resumoSituacao(['Em produção', 'Em produção']), 'Em produção')
+  assert.equal(resumoSituacao(['Disponível para retirada', 'Disponível para retirada', 'Em produção']), '2 itens: Disponível para retirada · 1 item: Em produção')
 })

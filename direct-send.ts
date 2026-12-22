@@ -43,7 +43,7 @@ export function nomeEntrega(frete?: string): string {
 
 // Sem o nome ou sem a forma de entrega o texto tem outro formato: vai sem nome
 // de modelo, para um mesmo modelo nunca receber dois textos diferentes.
-export function textoAvisoPedido(tipo: TipoAviso, pedido: string, nome?: string, frete?: string): { texto: string; modelo?: string } {
+export function textoAvisoPedido(tipo: TipoAviso, pedido: string, nome?: string, frete?: string, rastreio?: string): { texto: string; modelo?: string } {
   const p = (nome ?? '').trim().split(/\s+/)[0]
   const primeiro = p ? p[0].toUpperCase() + p.slice(1).toLowerCase() : ''
   const oi = primeiro ? `Oi, ${primeiro}!` : 'Oi!'
@@ -54,9 +54,12 @@ export function textoAvisoPedido(tipo: TipoAviso, pedido: string, nome?: string,
     }
   }
   const por = nomeEntrega(frete)
+  const codigo = (rastreio ?? '').trim()
   return {
-    texto: `${oi} Seu pedido nº ${pedido} da Quick Gráfica saiu para entrega${por ? ` por ${por}` : ''}. Qualquer dúvida, é só responder esta mensagem.`,
-    ...(primeiro && por ? { modelo: 'qg_pedido_entrega' } : {}),
+    texto:
+      `${oi} Seu pedido nº ${pedido} da Quick Gráfica saiu para entrega${por ? ` por ${por}` : ''}.` +
+      `${codigo ? ` O código de rastreio é ${codigo}.` : ''} Qualquer dúvida, é só responder esta mensagem.`,
+    ...(primeiro && por ? { modelo: codigo ? 'qg_pedido_entrega_rastreio' : 'qg_pedido_entrega' } : {}),
   }
 }
 
@@ -110,4 +113,40 @@ export function bloqueioPorErro(codigo: number, detalhe: string, agora: number):
 export function avisosJaPassados(fase: string): Partial<Record<TipoAviso, number>> {
   if (fase === 'andamento') return {}
   return fase === 'pronto' ? { pronto: 1 } : { pronto: 1, transporte: 1 }
+}
+
+// O WhatsApp do cliente e o telefone do cadastro são o mesmo? DDD e os 8 dígitos
+// finais; o nono dígito pode faltar em qualquer um. Sem DDD não confirma.
+export function mesmoNumeroBR(a: string, b: string): boolean {
+  const chave = (x: string) => {
+    let d = x.replace(/\D/g, '').replace(/^0+/, '')
+    if ((d.length === 12 || d.length === 13) && d.startsWith('55')) d = d.slice(2)
+    return d.length === 10 || d.length === 11 ? d.slice(0, 2) + d.slice(-8) : ''
+  }
+  return !!chave(a) && chave(a) === chave(b)
+}
+
+// "Meu pedido está pronto?", "cadê meu material?", "tem rastreio?". Reclamação,
+// cancelamento, preço, prazo e pedido novo não entram: seguem com a Sophia.
+const COISA = '(?:pedidos?|encomendas?|materia(?:l|is)|servicos?|impress(?:ao|oes|os?)|cart(?:ao|oes)|panfletos?|adesivos?|banners?|convites?|blocos?|revistas?|compra)'
+const ESTADO = '(?:pront[oa]s?|cheg(?:ou|aram|a|am)|sai(?:u|ram)|enviad[oa]s?|postad[oa]s?|andamento|status|situacao|posicao|previsao|retirar|buscar|acompanhar|rastre\\w*|como (?:esta|ta|anda)|cade|onde)'
+const PERGUNTAS_DE_SITUACAO = [
+  new RegExp(`\\b(?:meus?|minhas?|nossos?|nossas?|do|da)\\s+${COISA}\\b.*\\b${ESTADO}\\b`),
+  new RegExp(`\\b${ESTADO}\\b.{0,25}\\b(?:meus?|minhas?|nossos?|nossas?|do|da)\\s+${COISA}\\b`),
+  /\b(?:pedido|status|situacao|andamento)\s*(?:d[eo]\s+)?(?:n[ro.]*\s*)?#?\d{4,8}\b/,
+  /\bja (?:foi |foram |esta |ta )?(?:enviad[oa]s?|postad[oa]s?|saiu)\b/,
+  /\b(?:codigo|numero|link) de rastre\w*/,
+]
+export function perguntaDeSituacao(texto: string): boolean {
+  const t = texto.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim()
+  if (!t || t.length > 200) return false
+  if (/errad|atras|absurd|reclam|cancel|devol|reembols|defeito|problema|rasgad|falt(?:ou|ando)|quanto|preco|valor|orcamento|prazo|\barte\b|fazer (?:um|outro|novo)|novo pedido|fechar|repetir/.test(t)) return false
+  return PERGUNTAS_DE_SITUACAO.some((re) => re.test(t))
+}
+
+export function resumoSituacao(nomes: string[]): string {
+  const por = new Map<string, number>()
+  for (const n of nomes) por.set(n, (por.get(n) ?? 0) + 1)
+  if (por.size <= 1) return [...por.keys()][0] ?? ''
+  return [...por].map(([n, q]) => `${q} ${q === 1 ? 'item' : 'itens'}: ${n}`).join(' · ')
 }

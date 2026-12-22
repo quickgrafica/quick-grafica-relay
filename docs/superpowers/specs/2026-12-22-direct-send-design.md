@@ -15,3 +15,9 @@ Aprovado pelo dono em 22/12/2026.
 - "Acompanhar pedido" (resposta de situação ao cliente) continua em espera; avisos à equipe não mudam.
 
 **Abordagens:** modelos fixos aprovados à mão (funciona, mas cada texto novo espera aprovação); Direct Send sem nome (menos controle); **Direct Send com nome fixo (escolhida)**, que permite acompanhar cada aviso.
+
+## Consulta de situação pelo cliente (22/12)
+- "Meu pedido está pronto?", rastreio ou o botão "Acompanhar pedido": responde com a situação do site, sem chamar a IA. Procura pelo WhatsApp do cliente nos 150 pedidos mais novos; se não achar, pede o número (do pedido ou do item).
+- Só fala de pedido cujo cadastro tem o mesmo DDD e número do WhatsApp. Outro caso vai para a equipe, sem dizer se o pedido existe.
+- `CONSULTA_PEDIDOS`: vazio, `teste` (só `PEDIDOS_TESTADORES`, que consultam qualquer pedido) ou `ligado`.
+- Rastreio: lido do campo do pedido no site (`frete_rastreio`). A lista de envios da Frenet exige token de parceiro.
