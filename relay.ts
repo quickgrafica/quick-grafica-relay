@@ -10313,7 +10313,7 @@ function parseMessages(payload: WaWebhookPayload): Promise<void>[] {
 
       for (const msg of value.messages) {
         // "Pode cobrar" / "Não cobrar": só vale vindo do número da equipe.
-        if (EQUIPE_WHATSAPP && mesmoNumeroBR(msg.from, EQUIPE_WHATSAPP)) {
+        if (NUMERO_CONFIRMA && mesmoNumeroBR(msg.from, NUMERO_CONFIRMA)) {
           const resp = lerRespostaCobranca(msg.button?.payload ?? msg.interactive?.button_reply?.id ?? msg.text?.body ?? '')
           if (resp) {
             if (!processedForAI.has(msg.id)) {
@@ -11826,6 +11826,9 @@ const SITUACOES_PEDIDO: Record<string, string> = {
 // AVISOS_PEDIDO no Railway: vazio = desligado; "teste" = o aviso vai só para o
 // número da equipe; "ligado" = vai para o cliente.
 const AVISOS_PEDIDO = ((v) => (v === 'teste' || v === 'ligado' ? v : ''))(env('AVISOS_PEDIDO').toLowerCase())
+// No modo teste, avisos, lembretes e perguntas de cobrança vão para
+// AVISOS_TESTE_WHATSAPP (22/12, pedido do dono); sem ele, para a equipe.
+const NUMERO_CONFIRMA = ((AVISOS_PEDIDO === 'teste' && env('AVISOS_TESTE_WHATSAPP').replace(/\D/g, '')) || EQUIPE_WHATSAPP)
 if (env('AVISOS_PEDIDO') && !AVISOS_PEDIDO) console.error('AVISOS_PEDIDO inválido (use "teste" ou "ligado") — avisos desligados')
 // 22/12: a Sophia responde "meu pedido está pronto?" com a situação do site.
 // CONSULTA_PEDIDOS no Railway: vazio = desligado (vai para a equipe, como
@@ -12140,7 +12143,7 @@ async function avisarPedido(p: PedidoSite, tipo: TipoAviso | 'lembrete' | 'pagam
   const { texto, modelo } = tipo === 'lembrete' ? textoLembrete(p.id, nome) : tipo === 'pagamento' ? textoPagamento(p.id, nome) : textoAvisoPedido(tipo, p.id, nome, p.freteTipo, p.rastreio)
   if (AVISOS_PEDIDO !== 'ligado') {
     const de = [...NUMEROS_ATIVOS].find((n) => !NUMEROS_SEM_RESUMO.has(n))
-    if (EQUIPE_WHATSAPP && de) await enviarDirectSend(chatKey(EQUIPE_WHATSAPP, de), texto, modelo, `teste · ${rotulo}`, false)
+    if (NUMERO_CONFIRMA && de) await enviarDirectSend(chatKey(NUMERO_CONFIRMA, de), texto, modelo, `teste · ${rotulo}`, false)
     console.log(`pedidos: ${rotulo} — teste, telefone ${conversa ? 'achado' : 'não achado'}`)
     return true
   }
@@ -12307,7 +12310,7 @@ function horaDeVerificarPedidos(agora = new Date()): boolean {
 // do pedido (só no resumo; lembrete ao cliente, só do que ela viu ficar pronto).
 const RESUMO_FILE = `${DATA_DIR}/resumo-pedidos.json`
 const RESUMO_LIGADO = env('RESUMO_DIARIO') !== '0'
-let resumoPedidos: { dia?: string; previa?: boolean; previaCobranca?: boolean; pedidos: Record<string, { grupo: string; desde: number; visto: boolean; lembrado?: number; cobranca?: 'perguntada' | 'sim' | 'nao' }> } = { pedidos: {} }
+let resumoPedidos: { dia?: string; previa?: boolean; previaCobrancaPara?: string; pedidos: Record<string, { grupo: string; desde: number; visto: boolean; lembrado?: number; cobranca?: 'perguntada' | 'sim' | 'nao' }> } = { pedidos: {} }
 try {
   const d = JSON.parse(readFileSync(RESUMO_FILE, 'utf8'))
   if (d?.pedidos) resumoPedidos = d
@@ -12357,7 +12360,7 @@ async function enviarResumo(): Promise<boolean> {
 async function pedirCobranca(p: PedidoSite): Promise<boolean> {
   const de = [...NUMEROS_ATIVOS].find((n) => !NUMEROS_SEM_RESUMO.has(n))
   const e = resumoPedidos.pedidos[p.id]
-  if (!EQUIPE_WHATSAPP || !de || !e) return false
+  if (!NUMERO_CONFIRMA || !de || !e) return false
   e.cobranca = 'perguntada'
   if (!salvarResumo()) return false
   const cliente = await clienteDoSite(p.cliente)
@@ -12365,14 +12368,14 @@ async function pedirCobranca(p: PedidoSite): Promise<boolean> {
     `Posso cobrar o pagamento do pedido nº ${p.id}?\n\n` +
     `Cliente: ${cliente?.nome ?? 'ver no painel'}\nValor: ${brl(p.total)}\nSituação: ${resumoSituacao(p.codigos.map(nomeSituacao))}\n\n` +
     'Se for boleto, sinal ou pagamento combinado, toque em Não cobrar.'
-  const r = await enviarDirectSend(chatKey(EQUIPE_WHATSAPP, de), texto, 'qg_confirma_cobranca', `Pedido nº ${p.id} · pergunta de cobrança`, false, [
+  const r = await enviarDirectSend(chatKey(NUMERO_CONFIRMA, de), texto, 'qg_confirma_cobranca', `Pedido nº ${p.id} · pergunta de cobrança`, false, [
     { id: `cob|sim|${p.id}`, title: 'Pode cobrar' },
     { id: `cob|nao|${p.id}`, title: 'Não cobrar' },
   ])
   return r.ok
 }
 async function responderCobranca(resp: { sim: boolean; pedido: string }, numero: string): Promise<void> {
-  const destino = chatKey(EQUIPE_WHATSAPP, numero)
+  const destino = chatKey(NUMERO_CONFIRMA, numero)
   const e = resumoPedidos.pedidos[resp.pedido]
   if (e?.cobranca !== 'perguntada') {
     await sendText(destino, `Pedido nº ${resp.pedido}: ${e?.cobranca ? 'essa cobrança já foi respondida' : 'não há cobrança esperando resposta'}. Nada foi enviado ao cliente.`)
@@ -12433,7 +12436,7 @@ let resumindo = false
 async function rotinaDaManha(): Promise<void> {
   const { dia, minutos } = partesBrasilia()
   const hora = diaUtil(new Date()) && minutos >= 8 * 60 + 30 && minutos < 12 * 60 && resumoPedidos.dia !== dia
-  const previa = !resumoPedidos.previa || (AVISOS_PEDIDO === 'teste' && !resumoPedidos.previaCobranca)
+  const previa = !resumoPedidos.previa || (AVISOS_PEDIDO === 'teste' && resumoPedidos.previaCobrancaPara !== NUMERO_CONFIRMA)
   if (!RESUMO_LIGADO || resumindo || !raizApiSite() || (!hora && !previa)) return
   resumindo = true
   try {
@@ -12441,14 +12444,14 @@ async function rotinaDaManha(): Promise<void> {
     anotarSituacoes(lista)
     // Marcado antes de enviar: um resumo por dia, mesmo se reiniciar no meio.
     const resumoAgora = hora || !resumoPedidos.previa
-    const perguntar = AVISOS_PEDIDO === 'teste' && !resumoPedidos.previaCobranca
+    const perguntar = AVISOS_PEDIDO === 'teste' && resumoPedidos.previaCobrancaPara !== NUMERO_CONFIRMA
     resumoPedidos.previa = true
-    if (perguntar) resumoPedidos.previaCobranca = true
+    if (perguntar) resumoPedidos.previaCobrancaPara = NUMERO_CONFIRMA
     if (hora) resumoPedidos.dia = dia
     if (!salvarResumo()) return
     if (resumoAgora) await enviarResumo()
     // Uma pergunta de exemplo, para a equipe testar os botões (só no modo teste).
-    const exemplo = perguntar ? lista.find((p) => resumoPedidos.pedidos[p.id]?.grupo === 'aprovacao' && !resumoPedidos.pedidos[p.id].cobranca) : undefined
+    const exemplo = perguntar ? lista.find((p) => resumoPedidos.pedidos[p.id]?.grupo === 'aprovacao' && !['sim', 'nao'].includes(resumoPedidos.pedidos[p.id].cobranca ?? '')) : undefined
     if (exemplo) await pedirCobranca(exemplo)
     if (hora) await lembrarClientes(lista)
   } catch (err) {
