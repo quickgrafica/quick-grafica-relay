@@ -12175,7 +12175,8 @@ async function verificarPedidos(): Promise<void> {
       est.fase = fase
       avisosPedidos.pedidos[p.id] = est
       const tipo: TipoAviso | null = fase === 'pronto' || fase === 'transporte' ? fase : null
-      if (!tipo || est.avisos[tipo]) continue
+      // No teste o mesmo pedido pode ir e voltar de situação quantas vezes quiser.
+      if (!tipo || (est.avisos[tipo] && AVISOS_PEDIDO === 'ligado')) continue
       // Marcado e salvo antes de enviar: se cair no meio, não repete.
       est.avisos[tipo] = Date.now()
       salvarAvisosPedidos()
@@ -12380,9 +12381,12 @@ serve({ fetch: app.fetch, port: PORT }, (info) => {
   setInterval(() => void refreshCatalogFromApi(), CATALOG_REFRESH_MS)
   setTimeout(() => void testarDirectSendUmaVez().catch((err) => console.error('direct-send: teste:', err)), 45 * 1000)
   if (AVISOS_PEDIDO) {
-    const ver = () => { if (horaDeVerificarPedidos()) void verificarPedidos() }
+    // No teste só a equipe recebe: confere a cada 5 min, a qualquer hora, até
+    // no recesso. Para cliente, de hora em hora e só no horário comercial.
+    const teste = AVISOS_PEDIDO === 'teste'
+    const ver = () => { if (teste || horaDeVerificarPedidos()) void verificarPedidos() }
     setTimeout(ver, 60 * 1000)
-    setInterval(ver, 60 * 60 * 1000)
+    setInterval(ver, (teste ? 5 : 60) * 60 * 1000)
   }
   setInterval(() => void verificarRetomadas().catch((err) => console.error('retomada:', err)), 10 * 60 * 1000)
   setInterval(() => {
