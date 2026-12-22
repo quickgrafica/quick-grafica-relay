@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { avisosJaPassados, textoPagamento, grupoDoPedido, textoResumo, textoLembrete, diasUteis, codigoCorreios, linhaRastreio, sophiaAvisa, mesmoNumeroBR, perguntaDeSituacao, resumoSituacao, nomeEntrega, corpoDirectSend, textoAvisoPedido, telefoneBR, falhasDeEnvio, lerRestricao, bloqueioPorErro } from './direct-send.js'
+import { avisosJaPassados, lerRespostaCobranca, textoPagamento, grupoDoPedido, textoResumo, textoLembrete, diasUteis, codigoCorreios, linhaRastreio, sophiaAvisa, mesmoNumeroBR, perguntaDeSituacao, resumoSituacao, nomeEntrega, corpoDirectSend, textoAvisoPedido, telefoneBR, falhasDeEnvio, lerRestricao, bloqueioPorErro } from './direct-send.js'
 
 const AGORA = Date.UTC(2027, 0, 4, 12)
 const DIA = 86_400_000
@@ -164,4 +164,19 @@ test('lembrete de pagamento', () => {
   assert.match(x.texto, /^Oi, Ana! .*pagamento do seu pedido nº 14599.*comprovante/)
   assert.equal(x.modelo, 'qg_pagamento_pendente')
   assert.equal(textoPagamento('1').modelo, undefined)
+})
+test('corpo com botões', () => {
+  const c = corpoDirectSend('55', 'Posso?', 'qg_x', [{ id: 'cob|sim|1', title: 'Pode cobrar' }]) as any
+  assert.equal(c.type, 'interactive')
+  assert.equal(c.category, 'utility')
+  assert.equal(c.text, undefined)
+  assert.deepEqual(c.interactive, { type: 'button', body: { text: 'Posso?' }, action: { buttons: [{ type: 'reply', reply: { id: 'cob|sim|1', title: 'Pode cobrar' } }] } })
+})
+test('resposta da equipe sobre cobrança', () => {
+  assert.deepEqual(lerRespostaCobranca('cob|sim|14599'), { sim: true, pedido: '14599' })
+  assert.deepEqual(lerRespostaCobranca('cob|nao|14599'), { sim: false, pedido: '14599' })
+  assert.deepEqual(lerRespostaCobranca('Pode cobrar 14599'), { sim: true, pedido: '14599' })
+  assert.deepEqual(lerRespostaCobranca('não cobrar o pedido nº 14599'), { sim: false, pedido: '14599' })
+  assert.deepEqual(lerRespostaCobranca('não pode cobrar 14599'), { sim: false, pedido: '14599' })
+  for (const t of ['Pode cobrar', 'cobrar 14599 amanhã?', 'ok', '14599', 'Posso cobrar o pagamento do pedido nº 14599?']) assert.equal(lerRespostaCobranca(t), null, t)
 })

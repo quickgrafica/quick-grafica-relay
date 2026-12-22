@@ -8,7 +8,8 @@
 
 const DIA_MS = 24 * 60 * 60 * 1000
 
-export function corpoDirectSend(to: string, texto: string, modelo?: string): Record<string, unknown> {
+export interface Botao { id: string; title: string }
+export function corpoDirectSend(to: string, texto: string, modelo?: string, botoes?: Botao[]): Record<string, unknown> {
   const body = texto.trim()
   if (!body) throw new Error('texto vazio')
   if (body.length > 1024) throw new Error('texto passa de 1024 caracteres')
@@ -17,8 +18,9 @@ export function corpoDirectSend(to: string, texto: string, modelo?: string): Rec
     messaging_product: 'whatsapp',
     recipient_type: 'individual',
     to,
-    type: 'text',
-    text: { body },
+    ...(botoes?.length
+      ? { type: 'interactive', interactive: { type: 'button', body: { text: body }, action: { buttons: botoes.map((b) => ({ type: 'reply', reply: { id: b.id, title: b.title } })) } } }
+      : { type: 'text', text: { body } }),
     category: 'utility',
     ...(modelo ? { direct_send_config: { template_name: modelo } } : {}),
   }
@@ -222,4 +224,13 @@ export function textoPagamento(pedido: string, nome?: string): { texto: string; 
     texto: `Oi${n ? `, ${n}` : ''}! Ainda não consta a confirmação do pagamento do seu pedido nº ${pedido} na Quick Gráfica. A produção começa depois dela. Se já pagou, envie o comprovante por aqui. Se precisar de ajuda para pagar, é só responder esta mensagem.`,
     ...(n ? { modelo: 'qg_pagamento_pendente' } : {}),
   }
+}
+
+// Botão ("cob|sim|14599") ou texto da equipe ("pode cobrar 14599").
+export function lerRespostaCobranca(texto: string): { sim: boolean; pedido: string } | null {
+  const b = texto.match(/^cob\|(sim|nao)\|(\d+)$/)
+  if (b) return { sim: b[1] === 'sim', pedido: b[2] }
+  const t = texto.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim()
+  const m = t.match(/^(nao )?(?:pode )?cobrar (?:o )?(?:pedido )?(?:n[^\d\s]* ?)?(\d{4,8})[.!]?$/)
+  return m ? { sim: !m[1], pedido: m[2] } : null
 }

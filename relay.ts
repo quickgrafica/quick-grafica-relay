@@ -4,7 +4,7 @@ import { serve } from '@hono/node-server'
 import { createHmac, createHash, timingSafeEqual } from 'node:crypto'
 import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from 'node:fs'
 import Anthropic from '@anthropic-ai/sdk'
-import { avisosJaPassados, bloqueioPorErro, codigoCorreios, diasUteis, grupoDoPedido, textoLembrete, textoPagamento, textoResumo, linhaRastreio, linkCorreios, sophiaAvisa, corpoDirectSend, falhasDeEnvio, lerRestricao, mesmoNumeroBR, nomeEntrega, perguntaDeSituacao, resumoSituacao, telefoneBR, textoAvisoPedido, type TipoAviso } from './direct-send.js'
+import { avisosJaPassados, bloqueioPorErro, codigoCorreios, diasUteis, grupoDoPedido, lerRespostaCobranca, textoLembrete, textoPagamento, textoResumo, linhaRastreio, linkCorreios, sophiaAvisa, corpoDirectSend, falhasDeEnvio, lerRestricao, mesmoNumeroBR, nomeEntrega, perguntaDeSituacao, resumoSituacao, telefoneBR, textoAvisoPedido, type TipoAviso } from './direct-send.js'
 
 // Load .env — real env wins.
 try {
@@ -10312,6 +10312,17 @@ function parseMessages(payload: WaWebhookPayload): Promise<void>[] {
       const pushName = value.contacts?.[0]?.profile?.name ?? ''
 
       for (const msg of value.messages) {
+        // "Pode cobrar" / "Não cobrar": só vale vindo do número da equipe.
+        if (EQUIPE_WHATSAPP && mesmoNumeroBR(msg.from, EQUIPE_WHATSAPP)) {
+          const resp = lerRespostaCobranca(msg.button?.payload ?? msg.interactive?.button_reply?.id ?? msg.text?.body ?? '')
+          if (resp) {
+            if (!processedForAI.has(msg.id)) {
+              processedForAI.add(msg.id)
+              void responderCobranca(resp, numero).catch((err) => console.error('cobrança: falhou:', err))
+            }
+            continue
+          }
+        }
         if (EQUIPE_WHATSAPP && msg.from === EQUIPE_WHATSAPP) {
           void equipeEscreveu(numero).catch((err) => console.error('aviso-equipe: reenvio em texto:', err))
           continue
@@ -11837,7 +11848,7 @@ const SIT_CANCELADO = new Set(['7', '8', '13'])
 // em vez de tratar a correção como mudança de situação dos pedidos.
 const VERSAO_SITUACOES = 3
 
-interface PedidoSite { id: string; cliente: string; freteTipo: string; rastreio: string; codigos: string[]; data: number; arte: string[] }
+interface PedidoSite { id: string; cliente: string; freteTipo: string; rastreio: string; codigos: string[]; data: number; arte: string[]; total: number }
 type FasePedido = 'pronto' | 'transporte' | 'finalizado' | 'cancelado' | 'andamento'
 
 function nomeSituacao(cod: string): string {
@@ -11888,6 +11899,7 @@ function lerPedidoSite(r: unknown): PedidoSite | null {
     freteTipo: typeof o.frete_tipo === 'string' ? o.frete_tipo : '',
     rastreio: typeof o.frete_rastreio === 'string' ? o.frete_rastreio : '',
     codigos,
+    total: Number(o.total) || 0,
     arte: itens.map((i) => String((i as Record<string, unknown> | null)?.arte_status ?? '?')),
     data: Date.parse(`${String(o.data ?? '').replace(' ', 'T')}-03:00`) || 0,
   }
@@ -12024,7 +12036,7 @@ function eventoDirectSend(texto: string, erro = false): void {
   salvarDirectSend()
 }
 
-async function enviarDirectSend(destino: string, texto: string, modelo: string | undefined, rotulo: string, avisar: boolean): Promise<{ ok: boolean; motivo?: string }> {
+async function enviarDirectSend(destino: string, texto: string, modelo: string | undefined, rotulo: string, avisar: boolean, botoes?: Array<{ id: string; title: string }>): Promise<{ ok: boolean; motivo?: string }> {
   const { phoneId } = splitChat(destino)
   const waba = wabaPorNumero.get(phoneId) ?? (phoneId === PHONE_NUMBER_ID ? WABA_ID : '')
   const bloqueio = waba ? directSend.bloqueios[waba] : undefined
@@ -12032,7 +12044,7 @@ async function enviarDirectSend(destino: string, texto: string, modelo: string |
     eventoDirectSend(`${rotulo}: não enviado, conta ${waba} parada (${bloqueio.motivo})`, true)
     return { ok: false, motivo: 'envio parado por restrição da Meta' }
   }
-  const r = await waApi('/messages', corpoDirectSend(destino, texto, modelo), GRAPH_DIRECT_SEND)
+  const r = await waApi('/messages', corpoDirectSend(destino, texto, modelo, botoes), GRAPH_DIRECT_SEND)
   if (r.ok) {
     const wamid = (r.data as { messages?: Array<{ id: string }> }).messages?.[0]?.id
     if (wamid) directSend.enviados[wamid] = { rotulo, at: Date.now(), avisar }
@@ -12295,7 +12307,7 @@ function horaDeVerificarPedidos(agora = new Date()): boolean {
 // do pedido (só no resumo; lembrete ao cliente, só do que ela viu ficar pronto).
 const RESUMO_FILE = `${DATA_DIR}/resumo-pedidos.json`
 const RESUMO_LIGADO = env('RESUMO_DIARIO') !== '0'
-let resumoPedidos: { dia?: string; previa?: boolean; pedidos: Record<string, { grupo: string; desde: number; visto: boolean; lembrado?: number }> } = { pedidos: {} }
+let resumoPedidos: { dia?: string; previa?: boolean; previaCobranca?: boolean; pedidos: Record<string, { grupo: string; desde: number; visto: boolean; lembrado?: number; cobranca?: 'perguntada' | 'sim' | 'nao' }> } = { pedidos: {} }
 try {
   const d = JSON.parse(readFileSync(RESUMO_FILE, 'utf8'))
   if (d?.pedidos) resumoPedidos = d
@@ -12339,6 +12351,67 @@ async function enviarResumo(): Promise<boolean> {
   console.log(`resumo: ${g.aprovacao.length} aguardando aprovação, ${g.producao.length} em produção, ${g.pronto.length} prontos`)
   return (await enviarDirectSend(chatKey(EQUIPE_WHATSAPP, de), textoResumo(`${dd}/${mes}`, g), 'qg_resumo_diario_v2', 'resumo diário', false)).ok
 }
+// 22/12 (pedido do dono): alguns clientes pagam só o sinal ou por boleto. Antes
+// de cobrar, a Sophia pergunta no número da equipe; sem o "Pode cobrar" de lá,
+// nada vai para o cliente.
+async function pedirCobranca(p: PedidoSite): Promise<boolean> {
+  const de = [...NUMEROS_ATIVOS].find((n) => !NUMEROS_SEM_RESUMO.has(n))
+  const e = resumoPedidos.pedidos[p.id]
+  if (!EQUIPE_WHATSAPP || !de || !e) return false
+  e.cobranca = 'perguntada'
+  if (!salvarResumo()) return false
+  const cliente = await clienteDoSite(p.cliente)
+  const texto =
+    `Posso cobrar o pagamento do pedido nº ${p.id}?\n\n` +
+    `Cliente: ${cliente?.nome ?? 'ver no painel'}\nValor: ${brl(p.total)}\nSituação: ${resumoSituacao(p.codigos.map(nomeSituacao))}\n\n` +
+    'Se for boleto, sinal ou pagamento combinado, toque em Não cobrar.'
+  const r = await enviarDirectSend(chatKey(EQUIPE_WHATSAPP, de), texto, 'qg_confirma_cobranca', `Pedido nº ${p.id} · pergunta de cobrança`, false, [
+    { id: `cob|sim|${p.id}`, title: 'Pode cobrar' },
+    { id: `cob|nao|${p.id}`, title: 'Não cobrar' },
+  ])
+  return r.ok
+}
+async function responderCobranca(resp: { sim: boolean; pedido: string }, numero: string): Promise<void> {
+  const destino = chatKey(EQUIPE_WHATSAPP, numero)
+  const e = resumoPedidos.pedidos[resp.pedido]
+  if (e?.cobranca !== 'perguntada') {
+    await sendText(destino, `Pedido nº ${resp.pedido}: ${e?.cobranca ? 'essa cobrança já foi respondida' : 'não há cobrança esperando resposta'}. Nada foi enviado ao cliente.`)
+    return
+  }
+  // Marcado antes: dois toques não viram duas cobranças.
+  e.cobranca = resp.sim ? 'sim' : 'nao'
+  if (!salvarResumo()) return
+  console.log(`cobrança: pedido nº ${resp.pedido} — equipe respondeu ${resp.sim ? 'pode cobrar' : 'não cobrar'}`)
+  if (!resp.sim) {
+    await sendText(destino, `Certo, não vou cobrar o pedido nº ${resp.pedido}.`)
+    return
+  }
+  let p: PedidoSite | null = null
+  try {
+    p = await pedidoPorNumero(resp.pedido)
+  } catch (err) {
+    console.error('cobrança: não consegui reler o pedido:', (err as Error).message)
+  }
+  if (!p) {
+    e.cobranca = 'perguntada'
+    salvarResumo()
+    await sendText(destino, `Não consegui conferir o pedido nº ${resp.pedido} no site agora, então não cobrei. Tente tocar de novo daqui a pouco.`)
+    return
+  }
+  if (grupoDoPedido(p.codigos, fasePedido(p)) !== 'aprovacao') {
+    await sendText(destino, `O pedido nº ${resp.pedido} já mudou para "${resumoSituacao(p.codigos.map(nomeSituacao))}", então não cobrei.`)
+    return
+  }
+  const foi = await avisarPedido(p, 'pagamento')
+  await sendText(
+    destino,
+    !foi
+      ? `Não consegui enviar a cobrança do pedido nº ${resp.pedido}.`
+      : AVISOS_PEDIDO === 'ligado'
+        ? `Pronto, enviei o lembrete de pagamento do pedido nº ${resp.pedido} ao cliente.`
+        : `Modo teste: o lembrete do pedido nº ${resp.pedido} veio para cá, e o cliente não recebeu nada.`,
+  )
+}
 // Uma vez por pedido: retirada com 3 dias úteis, pagamento com 2. Pagamento só de
 // pedido dos últimos 15 dias: cobrar pedido velho e abandonado incomoda à toa.
 async function lembrarClientes(lista: PedidoSite[]): Promise<void> {
@@ -12352,24 +12425,31 @@ async function lembrarClientes(lista: PedidoSite[]): Promise<void> {
     if (!retirada && !pagamento) continue
     e.lembrado = Date.now()
     if (!salvarResumo()) return
-    await avisarPedido(p, retirada ? 'lembrete' : 'pagamento')
+    if (retirada) await avisarPedido(p, 'lembrete')
+    else await pedirCobranca(p)
   }
 }
 let resumindo = false
 async function rotinaDaManha(): Promise<void> {
   const { dia, minutos } = partesBrasilia()
   const hora = diaUtil(new Date()) && minutos >= 8 * 60 + 30 && minutos < 12 * 60 && resumoPedidos.dia !== dia
-  const previa = !resumoPedidos.previa
+  const previa = !resumoPedidos.previa || (AVISOS_PEDIDO === 'teste' && !resumoPedidos.previaCobranca)
   if (!RESUMO_LIGADO || resumindo || !raizApiSite() || (!hora && !previa)) return
   resumindo = true
   try {
     const lista = await pedidosRecentes()
     anotarSituacoes(lista)
     // Marcado antes de enviar: um resumo por dia, mesmo se reiniciar no meio.
+    const resumoAgora = hora || !resumoPedidos.previa
+    const perguntar = AVISOS_PEDIDO === 'teste' && !resumoPedidos.previaCobranca
     resumoPedidos.previa = true
+    if (perguntar) resumoPedidos.previaCobranca = true
     if (hora) resumoPedidos.dia = dia
     if (!salvarResumo()) return
-    await enviarResumo()
+    if (resumoAgora) await enviarResumo()
+    // Uma pergunta de exemplo, para a equipe testar os botões (só no modo teste).
+    const exemplo = perguntar ? lista.find((p) => resumoPedidos.pedidos[p.id]?.grupo === 'aprovacao' && !resumoPedidos.pedidos[p.id].cobranca) : undefined
+    if (exemplo) await pedirCobranca(exemplo)
     if (hora) await lembrarClientes(lista)
   } catch (err) {
     console.error('resumo: falhou:', (err as Error).message)
