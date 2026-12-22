@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { avisosJaPassados, mesmoNumeroBR, perguntaDeSituacao, resumoSituacao, nomeEntrega, corpoDirectSend, textoAvisoPedido, telefoneBR, falhasDeEnvio, lerRestricao, bloqueioPorErro } from './direct-send.js'
+import { avisosJaPassados, codigoCorreios, linhaRastreio, sophiaAvisa, mesmoNumeroBR, perguntaDeSituacao, resumoSituacao, nomeEntrega, corpoDirectSend, textoAvisoPedido, telefoneBR, falhasDeEnvio, lerRestricao, bloqueioPorErro } from './direct-send.js'
 
 const AGORA = Date.UTC(2027, 0, 4, 12)
 const DIA = 86_400_000
@@ -108,4 +108,25 @@ test('resumo da situação por item', () => {
   assert.equal(resumoSituacao(['Em produção']), 'Em produção')
   assert.equal(resumoSituacao(['Em produção', 'Em produção']), 'Em produção')
   assert.equal(resumoSituacao(['Disponível para retirada', 'Disponível para retirada', 'Em produção']), '2 itens: Disponível para retirada · 1 item: Em produção')
+})
+test('quem avisa: transportadora fica com a Frenet', () => {
+  assert.equal(sophiaAvisa('transporte', 'Motoboy'), true)
+  for (const f of ['Correios - SEDEX', 'Loggi - Loggi', 'J&T Express - J&T Standard', 'Jadlog - Jadlog Package', 'Frete Grátis', '']) assert.equal(sophiaAvisa('transporte', f), false, f)
+  assert.equal(sophiaAvisa('pronto', 'Correios - SEDEX'), true)
+  assert.equal(sophiaAvisa('pronto', 'Retirada - Escritório'), true)
+  assert.equal(sophiaAvisa('pronto', 'Frete Grátis'), true)
+})
+test('código dos Correios na mensagem', () => {
+  assert.equal(codigoCorreios('Seu pedido AA123456785BR'), 'AA123456785BR')
+  assert.equal(codigoCorreios('aa 123 456 785 br'), 'AA123456785BR')
+  assert.equal(codigoCorreios('pedido 14557'), '')
+  assert.equal(codigoCorreios('AA123456785BR está atrasado'), '')
+})
+test('linha de rastreio', () => {
+  assert.match(linhaRastreio('transporte', 'Correios - SEDEX', 'aa123456785br'), /AA123456785BR\nhttps:\/\/rastreio\.frenet\.com\.br\/COR\/AA123456785BR$/)
+  assert.match(linhaRastreio('transporte', 'Loggi - Loggi', 'XYZ1'), /XYZ1/)
+  assert.match(linhaRastreio('transporte', 'Loggi - Loggi', ''), /Frenet by Skydropx/)
+  assert.equal(linhaRastreio('transporte', 'Motoboy', ''), '')
+  assert.equal(linhaRastreio('finalizado', 'Correios - SEDEX', ''), '')
+  assert.equal(linhaRastreio('andamento', 'Correios - SEDEX', 'AA123456785BR'), '')
 })

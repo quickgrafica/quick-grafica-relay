@@ -137,10 +137,11 @@ const PERGUNTAS_DE_SITUACAO = [
   /\bja (?:foi |foram |esta |ta )?(?:enviad[oa]s?|postad[oa]s?|saiu)\b/,
   /\b(?:codigo|numero|link) de rastre\w*/,
 ]
+const RECLAMACAO = /errad|atras|absurd|reclam|cancel|devol|reembols|defeito|problema|rasgad|falt(?:ou|ando)/
 export function perguntaDeSituacao(texto: string): boolean {
   const t = texto.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim()
   if (!t || t.length > 200) return false
-  if (/errad|atras|absurd|reclam|cancel|devol|reembols|defeito|problema|rasgad|falt(?:ou|ando)|quanto|preco|valor|orcamento|prazo|\barte\b|fazer (?:um|outro|novo)|novo pedido|fechar|repetir/.test(t)) return false
+  if (RECLAMACAO.test(t) || /quanto|preco|valor|orcamento|prazo|\barte\b|fazer (?:um|outro|novo)|novo pedido|fechar|repetir/.test(t)) return false
   return PERGUNTAS_DE_SITUACAO.some((re) => re.test(t))
 }
 
@@ -149,4 +150,32 @@ export function resumoSituacao(nomes: string[]): string {
   for (const n of nomes) por.set(n, (por.get(n) ?? 0) + 1)
   if (por.size <= 1) return [...por.keys()][0] ?? ''
   return [...por].map(([n, q]) => `${q} ${q === 1 ? 'item' : 'itens'}: ${n}`).join(' · ')
+}
+
+// Quem avisa o cliente (22/12, combinado com o dono). A Frenet já manda pelo
+// WhatsApp dela "postado", "saiu para entrega" e "entregue" de toda etiqueta;
+// a Sophia avisa retirada e motoboy. "Frete Grátis" e "Personalizado" podem ir
+// com etiqueta, então o envio deles também não é avisado aqui.
+const comTransportadora = (frete?: string) => !['', 'motoboy'].includes(nomeEntrega(frete))
+export function sophiaAvisa(tipo: TipoAviso, frete?: string): boolean {
+  return tipo === 'pronto' || nomeEntrega(frete) === 'motoboy'
+}
+
+// "AA123456785BR": a mensagem da Frenet chama o código de rastreio de "pedido".
+// Reclamação com o código junto segue com o atendimento.
+export function codigoCorreios(texto: string): string {
+  if (texto.length > 300 || RECLAMACAO.test(texto.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, ''))) return ''
+  const m = texto.match(/\b([A-Za-z]{2})\s?(\d{3})\s?(\d{3})\s?(\d{3})\s?(BR)\b/i)
+  return m ? m.slice(1).join('').toUpperCase() : ''
+}
+export function linkCorreios(codigo: string): string {
+  return `https://rastreio.frenet.com.br/COR/${codigo}`
+}
+export function linhaRastreio(fase: string, frete: string, rastreio: string): string {
+  if (fase !== 'transporte' && fase !== 'finalizado') return ''
+  const r = rastreio.trim()
+  const correios = codigoCorreios(r)
+  if (correios) return `Rastreio: ${correios}\n${linkCorreios(correios)}`
+  if (r) return `Rastreio: ${r}`
+  return fase === 'transporte' && comTransportadora(frete) ? 'O link de rastreio chega no seu WhatsApp pela *Frenet by Skydropx*, que cuida do nosso envio.' : ''
 }

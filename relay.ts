@@ -4,7 +4,7 @@ import { serve } from '@hono/node-server'
 import { createHmac, createHash, timingSafeEqual } from 'node:crypto'
 import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from 'node:fs'
 import Anthropic from '@anthropic-ai/sdk'
-import { avisosJaPassados, bloqueioPorErro, corpoDirectSend, falhasDeEnvio, lerRestricao, mesmoNumeroBR, nomeEntrega, perguntaDeSituacao, resumoSituacao, telefoneBR, textoAvisoPedido, type TipoAviso } from './direct-send.js'
+import { avisosJaPassados, bloqueioPorErro, codigoCorreios, linhaRastreio, linkCorreios, sophiaAvisa, corpoDirectSend, falhasDeEnvio, lerRestricao, mesmoNumeroBR, nomeEntrega, perguntaDeSituacao, resumoSituacao, telefoneBR, textoAvisoPedido, type TipoAviso } from './direct-send.js'
 
 // Load .env — real env wins.
 try {
@@ -9369,6 +9369,19 @@ async function handleWithAIInterno(
     if (!buttons.ok) await sendText(chatId, 'Posso fechar o pedido? É só me confirmar. 🙂')
     return
   }
+  // 22/12: código dos Correios ("Seu pedido AA123456785BR", da mensagem da
+  // Frenet): responde com o link de rastreio, sem chamar a IA.
+  const codigo = consultaLiberada(chatId) && !temMidiaPendente(chatId) ? codigoCorreios(userText) : ''
+  if (codigo) {
+    acompanhandoPedido.delete(chatId)
+    const r = await sendButtons(chatId, `Esse é o código de rastreio dos Correios. 📦 Aqui você vê onde está o seu pacote:\n\n${linkCorreios(codigo)}`, [
+      { id: 'wiz|human', title: 'Falar com atendente' },
+    ])
+    if (r.ok) {
+      console.log(`pedidos: #${codigoDaConversa(chatId)} mandou um código dos Correios — respondido com o link`)
+      return
+    }
+  }
   // 22/12: "meu pedido está pronto?", "cadê meu material?", "tem rastreio?" —
   // respondido com a situação do site, sem chamar a IA. No meio de um
   // orçamento, "meu pedido" é o que está sendo montado: segue com a Sophia.
@@ -12101,8 +12114,12 @@ function conversaDoTelefone(bruto: string): { chatId: string; ultimaDele: number
   return tel && de ? { chatId: chatKey(tel, de), ultimaDele: 0 } : null
 }
 
-async function avisarPedido(p: PedidoSite, tipo: TipoAviso): Promise<void> {
+async function avisarPedido(p: PedidoSite, tipo: TipoAviso): Promise<boolean> {
   const rotulo = `Pedido nº ${p.id} · ${tipo === 'pronto' ? 'pronto para retirada' : 'saiu para entrega'}`
+  if (!sophiaAvisa(tipo, p.freteTipo)) {
+    console.log(`pedidos: ${rotulo} — envio por ${p.freteTipo || '?'}, sem aviso da Sophia (a Frenet avisa)`)
+    return false
+  }
   const cliente = await clienteDoSite(p.cliente)
   const conversa = cliente?.telefone ? conversaDoTelefone(cliente.telefone) : null
   const nome = (conversa && nomeDoCliente(conversa.chatId)) || cliente?.nome
@@ -12111,27 +12128,28 @@ async function avisarPedido(p: PedidoSite, tipo: TipoAviso): Promise<void> {
     const de = [...NUMEROS_ATIVOS].find((n) => !NUMEROS_SEM_RESUMO.has(n))
     if (EQUIPE_WHATSAPP && de) await enviarDirectSend(chatKey(EQUIPE_WHATSAPP, de), texto, modelo, `teste · ${rotulo}`, false)
     console.log(`pedidos: ${rotulo} — teste, telefone ${conversa ? 'achado' : 'não achado'}`)
-    return
+    return true
   }
   if (!conversa) {
     eventoDirectSend(`${rotulo}: sem celular no cadastro do site`, true)
     await avisoPedidoEquipe('Aviso de pedido não enviado ⚠️', rotulo, 'O cadastro do site não tem um celular válido. Vale avisar o cliente.')
-    return
+    return true
   }
   const { chatId } = conversa
   const { to } = splitChat(chatId)
-  if (NAO_RESPONDER.has(to) || numerosProprios.has(to)) return
+  if (NAO_RESPONDER.has(to) || numerosProprios.has(to)) return false
   // Dentro das 24 h o texto comum chega sem custo e sem modelo.
   if (Date.now() - conversa.ultimaDele < JANELA_LIVRE_MS) {
     const t = await sendText(chatId, texto)
     if (t.ok) console.log(`pedidos: ${rotulo} — cliente avisado por texto comum`)
     // Queda de rede: pode ter chegado. Não manda de novo por outro caminho.
     else if (t.status === 503) eventoDirectSend(`${rotulo}: sem resposta da Meta, não sei se chegou`, true)
-    if (t.ok || t.status === 503) return
+    if (t.ok || t.status === 503) return true
   }
   const r = await enviarDirectSend(chatId, texto, modelo, rotulo, true)
   if (r.ok) logMessage({ direction: 'out', chatId, text: texto, timestamp: Date.now() })
   else await avisoPedidoEquipe('Aviso de pedido não enviado ⚠️', rotulo, 'O WhatsApp recusou o aviso. Vale avisar o cliente.')
+  return true
 }
 
 // Exemplo de cada conta para OUTRO número da própria gráfica. A Sophia ignora
@@ -12316,7 +12334,8 @@ function textoSituacao(p: PedidoSite): string {
     linhas.push(emRecesso() ? `Estamos em recesso: a retirada volta ${proximaAbertura()}.` : 'Já pode retirar, de segunda a sexta, das 8h30 às 18h30.')
   else if (fase === 'transporte') linhas.push(`Saiu para entrega${por ? ` por ${por}` : ''}.`)
   else if (fase === 'andamento' && emRecesso()) linhas.push(`Estamos em recesso: a produção volta ${proximaAbertura().replace(/ às .*/, '')}.`)
-  if (p.rastreio.trim() && (fase === 'transporte' || fase === 'finalizado')) linhas.push(`Código de rastreio: ${p.rastreio.trim()}`)
+  const rastreio = linhaRastreio(fase, p.freteTipo, p.rastreio)
+  if (rastreio) linhas.push(rastreio)
   return linhas.join('\n')
 }
 async function responderSituacao(chatId: string, texto: string, replyTo?: string): Promise<boolean> {
@@ -12356,8 +12375,7 @@ async function testarAvisoDoPedido(num: string): Promise<string> {
   const onde = `pedido nº ${num}: ${p.codigos.length} item(ns), ${p.codigos.map(nomeSituacao).join(' / ')}`
   console.log(`pedidos: ${onde}`)
   if (fase !== 'pronto' && fase !== 'transporte') return `${onde} — ainda não geraria aviso (todos os itens precisam estar prontos ou em transporte)`
-  await avisarPedido(p, fase)
-  return `${onde} — aviso enviado à equipe`
+  return (await avisarPedido(p, fase)) ? `${onde} — aviso enviado à equipe` : `${onde} — envio por ${p.freteTipo || '?'}: quem avisa é a Frenet`
 }
 
 // Sonda de 14/12: para cada código de situação que aparece nos pedidos mais

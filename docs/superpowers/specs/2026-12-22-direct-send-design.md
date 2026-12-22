@@ -21,3 +21,8 @@ Aprovado pelo dono em 22/12/2026.
 - Só fala de pedido cujo cadastro tem o mesmo DDD e número do WhatsApp. Outro caso vai para a equipe, sem dizer se o pedido existe.
 - `CONSULTA_PEDIDOS`: vazio, `teste` (só `PEDIDOS_TESTADORES`, que consultam qualquer pedido) ou `ligado`.
 - Rastreio: lido do campo do pedido no site (`frete_rastreio`). A lista de envios da Frenet exige token de parceiro.
+
+## Divisão com a Frenet (22/12)
+- A Frenet avisa pelo WhatsApp dela os envios por transportadora; a Sophia avisa retirada e motoboy. Frete Grátis e Personalizado não geram aviso de envio.
+- Código dos Correios na mensagem: responde com o link `rastreio.frenet.com.br/COR/<código>`.
+- Pedido em transporte sem código no site: diz que o link chega pela Frenet by Skydropx.
