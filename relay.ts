@@ -1,10 +1,11 @@
 import { Hono } from 'hono'
 import type { ContentfulStatusCode } from 'hono/utils/http-status'
 import { serve } from '@hono/node-server'
-import { createHmac, createHash, timingSafeEqual } from 'node:crypto'
+import { createHmac, createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from 'node:fs'
 import Anthropic from '@anthropic-ai/sdk'
 import { avisosJaPassados, bloqueioPorErro, codigoCorreios, diasUteis, grupoDoPedido, lerRespostaCobranca, textoLembrete, textoPagamento, textoResumo, linhaRastreio, linkCorreios, sophiaAvisa, corpoDirectSend, falhasDeEnvio, lerRestricao, mesmoNumeroBR, nomeEntrega, perguntaDeSituacao, resumoSituacao, telefoneBR, textoAvisoPedido, type TipoAviso } from './direct-send.js'
+import { baseAsaas, corpoLink, ehPago, lerAmbiente, lerEvento, lerRespostaLink, textoLinkCliente, textoPagoCliente, textoPagoEquipe, textoPerguntaEquipe, tipoCobranca, tokenConfere, type EventoAsaas } from './asaas.js'
 
 // Load .env — real env wins.
 try {
@@ -6806,6 +6807,10 @@ async function handleWizardTap(chatId: string, id: string, replyTo?: string, pus
       const pgto = pagamentoEscolhido.get(chatId)
       pagamentoEscolhido.delete(chatId)
       if (pgto) pend.unshift(`pagamento: ${pgto}`)
+      // 22/12: Pix ou cartão no chat → a equipe decide se manda o link do Asaas.
+      const tipoAsaas = tipoCobranca(pgto)
+      if (ASAAS_API_KEY && tipoAsaas && pedido && Date.now() - pedido.at < PENDING_OPTIONS_TTL_MS)
+        void perguntarLinkAsaas(chatId, pedido.valor, pedido.produto, tipoAsaas, pushName).catch((err) => console.error('asaas: pergunta do link falhou:', err))
       const resumoPedido = (pedido ? `✅ PEDIDO FECHADO: ${pedido.produto ?? 'orçamento'} · ${brl(pedido.valor)}` : '✅ PEDIDO FECHADO (valor na conversa)') + (pend.length ? ` | pendente: ${pend.join('; ')}` : '')
       if (pedido) ultimoPedidoFechado.set(chatId, { texto: `${pedido.produto ?? 'orçamento'} · ${brl(pedido.valor)}`, at: Date.now() })
       // 14/12 (pedido do dono): um aviso só, completo. Se a ficha de cadastro
@@ -10513,6 +10518,17 @@ function parseMessages(payload: WaWebhookPayload): Promise<void>[] {
       const pushName = value.contacts?.[0]?.profile?.name ?? ''
 
       for (const msg of value.messages) {
+        // "Pode mandar" / "Não mandar" (link do Asaas): só do número da equipe.
+        if (ASAAS_API_KEY && NUMERO_ASAAS && mesmoNumeroBR(msg.from, NUMERO_ASAAS)) {
+          const resp = lerRespostaLink(msg.button?.payload ?? msg.interactive?.button_reply?.id ?? '')
+          if (resp) {
+            if (!processedForAI.has(msg.id)) {
+              processedForAI.add(msg.id)
+              void responderLinkAsaas(resp, numero).catch((err) => console.error('asaas: resposta da equipe falhou:', err))
+            }
+            continue
+          }
+        }
         // "Pode cobrar" / "Não cobrar": só vale vindo do número da equipe.
         if (NUMERO_CONFIRMA && mesmoNumeroBR(msg.from, NUMERO_CONFIRMA)) {
           const resp = lerRespostaCobranca(msg.button?.payload ?? msg.interactive?.button_reply?.id ?? msg.text?.body ?? '')
@@ -11667,6 +11683,51 @@ app.get('/direct-send', async (c) => {
   })
 })
 
+// 22/12: webhook do Asaas. Responde 200 logo e processa depois; o mesmo evento
+// pode chegar mais de uma vez, então o id dele é guardado.
+app.post('/asaas/webhook', async (c) => {
+  if (!ASAAS_WEBHOOK_TOKEN || !tokenConfere(c.req.header('asaas-access-token'), ASAAS_WEBHOOK_TOKEN)) return c.json({ error: 'unauthorized' }, 401)
+  const body: unknown = await c.req.json().catch(() => null)
+  const ev = lerEvento(body)
+  if (!ev || asaas.eventos.includes(ev.id)) return c.json({ ok: true })
+  asaas.eventos.push(ev.id)
+  salvarAsaas()
+  if (ehPago(ev.evento) && ev.link) void asaasPago(ev).catch((err) => console.error('asaas: aviso de pago falhou:', err))
+  return c.json({ ok: true })
+})
+// Situação do Asaas: /asaas?token=<DASHBOARD_TOKEN>. Com &teste=1 (&valor=10),
+// só no sandbox, manda a pergunta do link para o número de teste.
+app.get('/asaas', async (c) => {
+  if (c.req.query('token') !== DASHBOARD_TOKEN) return c.json({ error: 'unauthorized' }, 401)
+  let chave = 'sem ASAAS_API_KEY'
+  if (ASAAS_API_KEY) {
+    const r = await asaasApi('GET', '/paymentLinks?limit=1')
+    chave = r.ok ? 'aceita' : `recusada (HTTP ${r.status}) ${erroAsaas(r.data)}`.trim()
+  }
+  let teste: string | undefined
+  if (c.req.query('teste') === '1') {
+    const de = deAsaas()
+    const valor = Math.min(Math.max(Number(c.req.query('valor')) || 10, 5), 1000)
+    teste = !ASAAS_TESTE
+      ? 'o teste só roda no sandbox'
+      : !ASAAS_API_KEY || !de || !NUMERO_ASAAS
+        ? 'faltam a chave ou o número de teste'
+        : (await perguntarLinkAsaas(chatKey(NUMERO_ASAAS, de), valor, 'Teste do Asaas', 'PIX', undefined, true))
+          ? `pergunta do link de ${brl(valor)} enviada ao número de teste`
+          : 'a pergunta não foi enviada (veja os logs)'
+  }
+  return c.json({
+    ambiente: ASAAS_AMBIENTE,
+    chave,
+    webhook: ASAAS_WEBHOOK_TOKEN ? 'com token' : 'sem ASAAS_WEBHOOK_TOKEN',
+    teste,
+    cobrancas: Object.entries(asaas.cobrancas)
+      .sort((a, b) => b[1].at - a[1].at)
+      .slice(0, 10)
+      .map(([ref, v]) => ({ ref, estado: v.estado, valor: v.valor, tipo: v.tipo, at: new Date(v.at).toISOString(), teste: !!v.teste })),
+  })
+})
+
 // Lets the dashboard reply to a customer as the business. Gated by the same
 // DASHBOARD_TOKEN as the rest of the dashboard (not RELAY_SECRET) — anyone who
 // can see the conversations can reply to them, and the two tokens stay
@@ -12630,6 +12691,169 @@ async function responderCobranca(resp: { sim: boolean; pedido: string }, numero:
         ? `Pronto, enviei o lembrete de pagamento do pedido nº ${resp.pedido} ao cliente.`
         : `Modo teste: o lembrete do pedido nº ${resp.pedido} veio para cá, e o cliente não recebeu nada.`,
   )
+}
+
+// --- Asaas: link de pagamento da Sophia (22/12, pedido do dono) ---
+// Cliente fecha no chat escolhendo Pix ou cartão → a equipe recebe "Posso
+// mandar o link?" → no "Pode mandar", a Sophia cria o link no Asaas e manda
+// ao cliente → o webhook do Asaas avisa que pagou → a Sophia agradece o
+// cliente e avisa a equipe. Só os links criados aqui contam: as cobranças do
+// site (que também usam o Asaas) são ignoradas.
+// ASAAS_API_KEY: chave da API. ASAAS_AMBIENTE: vazio = sandbox; "producao"
+// usa a API de verdade. No sandbox, pergunta, link e avisos vão só para o
+// número de teste (AVISOS_TESTE_WHATSAPP). ASAAS_WEBHOOK_TOKEN: o mesmo token
+// cadastrado no webhook do painel do Asaas.
+const ASAAS_API_KEY = env('ASAAS_API_KEY')
+const ASAAS_AMBIENTE = lerAmbiente(env('ASAAS_AMBIENTE'))
+const ASAAS_TESTE = ASAAS_AMBIENTE !== 'producao'
+const ASAAS_WEBHOOK_TOKEN = env('ASAAS_WEBHOOK_TOKEN')
+const NUMERO_ASAAS = (ASAAS_TESTE && env('AVISOS_TESTE_WHATSAPP').replace(/\D/g, '')) || EQUIPE_WHATSAPP
+const ASAAS_FILE = `${DATA_DIR}/asaas.json`
+interface CobrancaAsaas {
+  chatId: string
+  nome?: string
+  valor: number
+  produto?: string
+  tipo: 'PIX' | 'CREDIT_CARD'
+  estado: 'perguntada' | 'criando' | 'enviada' | 'paga' | 'nao'
+  link?: string
+  url?: string
+  at: number
+  pagoEm?: number
+  teste?: boolean
+}
+let asaas: { cobrancas: Record<string, CobrancaAsaas>; eventos: string[] } = { cobrancas: {}, eventos: [] }
+try {
+  if (existsSync(ASAAS_FILE)) asaas = { ...asaas, ...(JSON.parse(readFileSync(ASAAS_FILE, 'utf8')) as Partial<typeof asaas>) }
+} catch (err) {
+  console.error('asaas: não li o estado salvo:', err)
+}
+if (ASAAS_API_KEY) console.log(`asaas: ligado no ${ASAAS_TESTE ? 'sandbox (tudo vai para o número de teste)' : 'ambiente de produção'}${ASAAS_WEBHOOK_TOKEN ? '' : ' — sem ASAAS_WEBHOOK_TOKEN, o aviso de pago fica desligado'}`)
+function salvarAsaas(): boolean {
+  // 30 dias de cobranças bastam; o Asaas guarda o resto.
+  const limite = Date.now() - 30 * 86400_000
+  for (const [k, v] of Object.entries(asaas.cobrancas)) if (v.at < limite) delete asaas.cobrancas[k]
+  asaas.eventos = asaas.eventos.slice(-500)
+  try {
+    writeFileSync(`${ASAAS_FILE}.tmp`, JSON.stringify(asaas))
+    renameSync(`${ASAAS_FILE}.tmp`, ASAAS_FILE)
+    return true
+  } catch (err) {
+    console.error('asaas: não salvei o estado:', err)
+    return false
+  }
+}
+async function asaasApi(metodo: 'GET' | 'POST' | 'DELETE', caminho: string, corpo?: unknown): Promise<{ ok: boolean; status: number; data: unknown }> {
+  try {
+    const r = await fetch(`${baseAsaas(ASAAS_AMBIENTE)}${caminho}`, {
+      method: metodo,
+      headers: { access_token: ASAAS_API_KEY, 'Content-Type': 'application/json', 'User-Agent': 'quick-grafica-relay' },
+      body: corpo === undefined ? undefined : JSON.stringify(corpo),
+      signal: AbortSignal.timeout(15_000),
+    })
+    const data: unknown = await r.json().catch(() => null)
+    return { ok: r.ok, status: r.status, data }
+  } catch (err) {
+    return { ok: false, status: 0, data: { erro: (err as Error).message } }
+  }
+}
+function erroAsaas(data: unknown): string {
+  const e = (data as { errors?: Array<{ description?: string }> } | null)?.errors?.[0]?.description
+  return mascararDados(String(e ?? '')).slice(0, 160)
+}
+// O número de onde a Sophia fala com a equipe (o mesmo da pergunta de cobrança).
+const deAsaas = (): string | undefined => [...NUMEROS_ATIVOS].find((n) => !NUMEROS_SEM_RESUMO.has(n))
+const LINK_ASAAS = /^https:\/\/([a-z0-9-]+\.)*asaas\.com\/\S+$/
+
+async function perguntarLinkAsaas(chatId: string, valor: number, produto: string | undefined, tipo: 'PIX' | 'CREDIT_CARD', pushName?: string, teste = false): Promise<boolean> {
+  const de = deAsaas()
+  if (!ASAAS_API_KEY || !NUMERO_ASAAS || !de || !(valor > 0)) return false
+  const ref = randomBytes(5).toString('hex')
+  const info = clientes[chatId]
+  const nome = primeiroNome(info?.nomeDito ?? info?.nome ?? pushName) || undefined
+  asaas.cobrancas[ref] = { chatId, nome, valor: Math.round(valor * 100) / 100, produto, tipo, estado: 'perguntada', at: Date.now(), ...(teste ? { teste } : {}) }
+  if (!salvarAsaas()) return false
+  const cliente = `${nome ?? 'sem nome'} (${telefoneLegivel(splitChat(chatId).to)})`
+  const r = await enviarDirectSend(chatKey(NUMERO_ASAAS, de), textoPerguntaEquipe({ cliente, produto, valor: brl(valor), tipo, teste: ASAAS_TESTE }), 'qg_confirma_link', `asaas ${ref} · pergunta do link`, false, [
+    { id: `asl|sim|${ref}`, title: 'Pode mandar' },
+    { id: `asl|nao|${ref}`, title: 'Não mandar' },
+  ])
+  console.log(`asaas: ${ref} — ${r.ok ? 'perguntei à equipe se mando o link' : `pergunta não foi (${r.motivo})`} (${brl(valor)}, chatId=${chatId})`)
+  return r.ok
+}
+
+async function responderLinkAsaas(resp: { sim: boolean; ref: string }, numero: string): Promise<void> {
+  const destino = chatKey(NUMERO_ASAAS, numero)
+  const c = asaas.cobrancas[resp.ref]
+  if (!c || c.estado !== 'perguntada') {
+    await sendText(destino, c ? 'Esse link já foi respondido. Nada novo foi enviado ao cliente.' : 'Não achei esse pedido de link. Nada foi enviado ao cliente.')
+    return
+  }
+  if (!resp.sim) {
+    c.estado = 'nao'
+    salvarAsaas()
+    console.log(`asaas: ${resp.ref} — equipe respondeu não mandar`)
+    await sendText(destino, 'Certo, não mandei o link.')
+    return
+  }
+  // Marcado antes: dois toques não viram dois links.
+  c.estado = 'criando'
+  if (!salvarAsaas()) return
+  const r = await asaasApi('POST', '/paymentLinks', corpoLink({ ref: resp.ref, valor: c.valor, produto: c.produto, tipo: c.tipo }, Date.now()))
+  const d = (r.data ?? {}) as { id?: unknown; url?: unknown }
+  if (!r.ok || typeof d.id !== 'string' || typeof d.url !== 'string' || !LINK_ASAAS.test(d.url)) {
+    c.estado = 'perguntada'
+    salvarAsaas()
+    console.error(`asaas: ${resp.ref} — link não criado (HTTP ${r.status}) ${erroAsaas(r.data)}`)
+    await sendText(destino, `Não consegui criar o link no Asaas agora (erro ${r.status || 'de conexão'}). Nada foi enviado ao cliente. Pode tocar em Pode mandar de novo daqui a pouco.`)
+    return
+  }
+  c.link = d.id
+  c.url = d.url
+  c.estado = 'enviada'
+  salvarAsaas()
+  console.log(`asaas: ${resp.ref} — link ${d.id} criado (${brl(c.valor)})`)
+  const teste = ASAAS_TESTE || c.teste
+  const env = await sendText(teste ? destino : c.chatId, textoLinkCliente({ nome: c.nome, valor: brl(c.valor), tipo: c.tipo, url: d.url }))
+  if (!env.ok) {
+    await sendText(destino, `Criei o link, mas não consegui mandar ao cliente pelo WhatsApp. Se quiser mandar à mão: ${d.url}`)
+    return
+  }
+  await sendText(destino, teste ? 'Modo teste: o link do sandbox veio para cá, e o cliente não recebeu nada.' : 'Pronto, mandei o link de pagamento ao cliente.')
+}
+
+async function asaasPago(ev: EventoAsaas): Promise<void> {
+  const ref = Object.keys(asaas.cobrancas).find((k) => asaas.cobrancas[k].link === ev.link)
+  if (!ref) {
+    console.log(`asaas: ${ev.evento} de cobrança que não é da Sophia — ignorado`)
+    return
+  }
+  const c = asaas.cobrancas[ref]
+  if (c.estado === 'paga') return
+  c.estado = 'paga'
+  c.pagoEm = Date.now()
+  salvarAsaas()
+  const de = deAsaas()
+  const valor = brl(ev.valor ?? c.valor)
+  const teste = ASAAS_TESTE || c.teste
+  console.log(`asaas: ${ref} — pago (${valor}, ${ev.evento})`)
+  const paraCliente = teste ? (de ? chatKey(NUMERO_ASAAS, de) : '') : c.chatId
+  const r = paraCliente ? await sendText(paraCliente, textoPagoCliente({ nome: c.nome, valor })) : { ok: false }
+  if (de && NUMERO_ASAAS) {
+    const cliente = `${c.nome ?? 'sem nome'} (${telefoneLegivel(splitChat(c.chatId).to)})`
+    await enviarDirectSend(
+      chatKey(NUMERO_ASAAS, de),
+      textoPagoEquipe({ cliente, produto: c.produto, valor, tipo: ev.tipo, teste: ASAAS_TESTE }) + (r.ok ? '' : '\n\nNão consegui avisar o cliente pelo WhatsApp.'),
+      'qg_pagamento_confirmado',
+      `asaas ${ref} · pago`,
+      false,
+    )
+  }
+  // Link de uso único: depois de pago, sai do ar para ninguém pagar duas vezes.
+  if (c.link) {
+    const del = await asaasApi('DELETE', `/paymentLinks/${encodeURIComponent(c.link)}`)
+    if (!del.ok) console.error(`asaas: ${ref} — não tirei o link do ar (HTTP ${del.status}) ${erroAsaas(del.data)}`)
+  }
 }
 // Uma vez por pedido: retirada com 3 dias úteis, pagamento com 2. Pagamento só de
 // pedido dos últimos 15 dias: cobrar pedido velho e abandonado incomoda à toa.
