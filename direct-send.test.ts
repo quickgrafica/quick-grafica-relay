@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { avisosJaPassados, corpoDirectSend, textoAvisoPedido, telefoneBR, falhasDeEnvio, lerRestricao, bloqueioPorErro } from './direct-send.js'
+import { avisosJaPassados, nomeEntrega, corpoDirectSend, textoAvisoPedido, telefoneBR, falhasDeEnvio, lerRestricao, bloqueioPorErro } from './direct-send.js'
 
 const AGORA = Date.UTC(2027, 0, 4, 12)
 const DIA = 86_400_000
@@ -25,7 +25,7 @@ test('texto: completo usa o modelo com nome; incompleto não', () => {
   assert.match(semNome.texto, /^Oi! Seu pedido/)
   assert.equal(semNome.modelo, undefined)
   const e = textoAvisoPedido('transporte', '7178', 'Ana', 'Correios - PAC')
-  assert.match(e.texto, /saiu para entrega por Correios - PAC\./)
+  assert.match(e.texto, /saiu para entrega por Correios \(PAC\)\./)
   assert.equal(e.modelo, 'qg_pedido_entrega')
   const semFrete = textoAvisoPedido('transporte', '7178', 'Ana', ' ')
   assert.match(semFrete.texto, /saiu para entrega\. /)
@@ -73,4 +73,14 @@ test('ponto de partida: pedido em produção ainda será avisado', () => {
   assert.deepEqual(avisosJaPassados('pronto'), { pronto: 1 })
   assert.deepEqual(avisosJaPassados('transporte'), { pronto: 1, transporte: 1 })
   assert.deepEqual(avisosJaPassados('finalizado'), { pronto: 1, transporte: 1 })
+})
+test('entrega: nome que o cliente entende, ou nenhum', () => {
+  assert.equal(nomeEntrega('Correios - SEDEX'), 'Correios (SEDEX)')
+  assert.equal(nomeEntrega('Correios - PAC'), 'Correios (PAC)')
+  assert.equal(nomeEntrega('Loggi - Loggi'), 'Loggi')
+  assert.equal(nomeEntrega('J&T Express - J&T Standard'), 'J&T Express')
+  assert.equal(nomeEntrega('Jadlog - Jadlog Package'), 'Jadlog')
+  assert.equal(nomeEntrega('Motoboy'), 'motoboy')
+  for (const x of ['Frete Grátis', 'Frete Personalizado', 'Retirada - Escritório', 'Shopping Oiapoque BH', '', undefined]) assert.equal(nomeEntrega(x), '')
+  assert.match(textoAvisoPedido('transporte', '1', 'Ana', 'Frete Grátis').texto, /saiu para entrega\. /)
 })

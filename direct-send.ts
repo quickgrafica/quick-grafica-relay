@@ -26,6 +26,21 @@ export function corpoDirectSend(to: string, texto: string, modelo?: string): Rec
 
 export type TipoAviso = 'pronto' | 'transporte'
 
+// "Forma de entrega" do site → como dizer ao cliente. Nome interno (Frete
+// Grátis, Shopping Oiapoque BH, Retirada…) não entra no texto.
+export function nomeEntrega(frete?: string): string {
+  const f = (frete ?? '').trim()
+  if (/^correios/i.test(f)) {
+    const servico = /sedex/i.test(f) ? ' (SEDEX)' : /\bpac\b/i.test(f) ? ' (PAC)' : ''
+    return `Correios${servico}`
+  }
+  if (/loggi/i.test(f)) return 'Loggi'
+  if (/j&t/i.test(f)) return 'J&T Express'
+  if (/jadlog/i.test(f)) return 'Jadlog'
+  if (/motoboy/i.test(f)) return 'motoboy'
+  return ''
+}
+
 // Sem o nome ou sem a forma de entrega o texto tem outro formato: vai sem nome
 // de modelo, para um mesmo modelo nunca receber dois textos diferentes.
 export function textoAvisoPedido(tipo: TipoAviso, pedido: string, nome?: string, frete?: string): { texto: string; modelo?: string } {
@@ -38,7 +53,7 @@ export function textoAvisoPedido(tipo: TipoAviso, pedido: string, nome?: string,
       ...(primeiro ? { modelo: 'qg_pedido_retirada' } : {}),
     }
   }
-  const por = (frete ?? '').trim()
+  const por = nomeEntrega(frete)
   return {
     texto: `${oi} Seu pedido nº ${pedido} da Quick Gráfica saiu para entrega${por ? ` por ${por}` : ''}. Qualquer dúvida, é só responder esta mensagem.`,
     ...(primeiro && por ? { modelo: 'qg_pedido_entrega' } : {}),
