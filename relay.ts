@@ -6503,6 +6503,14 @@ async function enviarLinkAposAviso(chatId: string, tipo: TipoLink, pushName?: st
   if (semResumo(chatId)) {
     // Sem botão pra outro WhatsApp: a equipe continua aqui mesmo.
     if ((avisoAquiEm.get(chatId) ?? 0) >= ini) return
+    // 22/12 (lona antiderrapante, 0011): a Sophia já tinha dito "alguém continua
+    // o atendimento por aqui mesmo" e a despedida automática saiu logo depois.
+    const ultimaDela = log.filter((e) => e.chatId === chatId && e.direction === 'out').pop()
+    if (ultimaDela && Date.now() - ultimaDela.timestamp < 2 * 60_000 && /equipe/i.test(ultimaDela.text) && /(por aqui|aqui mesmo|nesta conversa|neste chat|continua|segue)/i.test(ultimaDela.text)) {
+      avisoAquiEm.set(chatId, Date.now())
+      console.log(`atendente: ${chatId} — a Sophia já disse que a equipe segue aqui, despedida automática não saiu`)
+      return
+    }
     const abreAqui =
       tipo === 'pedido'
         ? 'Parabéns pelo pedido! 🎉\nJá deixei tudo anotado pro nosso atendimento.'
@@ -9230,6 +9238,9 @@ function semPrecoAntesDoResumo(chatId: string, texto: string, userText: string, 
   // used to pass (14/12): the customer saw prices item by item.
   if (/resumo do pedido|💰\s*\*?total/i.test(texto)) return texto
   if (PEDIU_PRECO.test(userText) || pendingOrder.has(chatId) || negociacaoPix.has(chatId)) return texto
+  // 22/12 (teste do dono): nas férias não tem resumo nem fechamento, e o preço
+  // dos 100 adesivos sumiu ("esse é o valor de hoje", sem o número).
+  if (semPedidos()) return texto
   // 15/12: duas clientes que pediram orçamento logo na primeira mensagem
   // ficaram sem o valor. Quem já pediu preço na conversa recebe o preço.
   if (mensagensDoCliente(chatId).some((t) => PEDIU_PRECO.test(t))) return texto
@@ -9517,6 +9528,20 @@ async function handleWithAIInterno(
     const buttons = await offersOrderButtons(chatId, 'Posso fechar o pedido? 🙂')
     if (!buttons.ok) await sendText(chatId, 'Posso fechar o pedido? É só me confirmar. 🙂')
     return
+  }
+  // 22/12 (teste do dono): nas férias, "Não, só isso" recebeu de novo "Quer mais
+  // alguma coisa?". Sem pedido pra fechar, a resposta é a despedida. Com
+  // anotação pra equipe pendente, segue pela IA, que manda o relatório.
+  if (semPedidos() && !temMidiaPendente(chatId) && !(pendencias.get(chatId)?.itens.length)) {
+    const ultima = ultimaSaidaAntes(chatId, seq)
+    const t = userText.trim().toLowerCase().replace(/,/g, ' ')
+    const m = t.match(NADA_MAIS)
+    if (ultima && terminaPerguntandoMaisAlgo(ultima.text) && t.length <= 40 && !t.includes('?') && m && NADA_MAIS_RESTO.test(t.slice(m[0].length))) {
+      console.log(`ai: "${userText.trim().slice(0, 30)}" nas férias — despedida sem chamar a IA (chatId=${chatId})`)
+      const r = await sendText(chatId, `Combinado! Os pedidos voltam a partir de ${voltaDosPedidos()}, e é só me chamar aqui que a gente segue. Obrigada pelo contato e boas festas! 😊`)
+      if (!r.ok) console.error('ai: send failed:', r.data)
+      return
+    }
   }
   if (respondeuNadaMais(chatId, userText, seq)) {
     console.log(`ai: "${userText.trim().slice(0, 30)}" depois de "mais alguma coisa?" — botões de fechamento sem chamar a IA (chatId=${chatId})`)
