@@ -5288,8 +5288,13 @@ function datasRecesso(
 // quinta e sexta são só pra fechar os que já entraram. A Sophia passa valores,
 // quantidades e o link do site, e não fecha pedido até a volta.
 const SEM_PEDIDOS_DESDE = env('SEM_PEDIDOS_DESDE') || '2026-12-16'
+// 22/12 (pedido do dono): "libere a sophia das férias, deixe ela trabalhar".
+// A partir desta data ela volta a fechar pedido; o recesso segue valendo pro
+// prazo (a produção volta em 04/01) e pra resposta da equipe.
+const PEDIDOS_LIBERADOS_DESDE = env('PEDIDOS_LIBERADOS_DESDE') || '2026-12-22'
 function semPedidos(agora = new Date()): boolean {
   const { dia } = partesBrasilia(agora)
+  if (PEDIDOS_LIBERADOS_DESDE && dia >= PEDIDOS_LIBERADOS_DESDE) return false
   return !!SEM_PEDIDOS_DESDE && !!RECESSO_FIM && dia >= SEM_PEDIDOS_DESDE && dia <= RECESSO_FIM
 }
 function voltaDosPedidos(agora = new Date()): string {
@@ -5317,6 +5322,14 @@ function avisoRecesso(agora = new Date()): string | undefined {
   }
   const r = datasRecesso(45, agora)
   if (!r) return undefined
+  if (r.emCurso) {
+    return (
+      `Férias coletivas em curso: a produção, a retirada e a equipe voltam em ${r.volta}. ` +
+      'Você atende, cota e fecha pedidos normalmente, com os botões de fechar e o pagamento como sempre. ' +
+      `O prazo de produção conta em dias úteis a partir de ${r.volta}: ao passar o prazo, diga que a produção começa em ${r.volta} e conte os dias úteis dali (ex.: 2 a 5 dias úteis = pronto entre o 2º e o 5º dia útil a partir de ${r.volta}). ` +
+      `Nunca prometa nada pronto, retirado ou enviado antes de ${r.volta}. Diga isso numa frase clara e gentil, uma vez na conversa.`
+    )
+  }
   return (
     `Férias coletivas: a Quick para de ${r.inicio} a ${r.fim} e volta em ${r.volta}. ` +
     `Nesse período não há produção, retirada nem resposta da equipe — você continua atendendo, cotando e fechando. ` +
