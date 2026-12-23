@@ -6034,7 +6034,9 @@ async function receberFichaInterno(chatId: string, responseJson: string | undefi
 // Returns false while the template is not approved, so the caller falls back
 // to the old one-line notice.
 async function avisarCadastro(chatId: string, ficha: NonNullable<ReturnType<typeof lerFicha>>, temperatura: string, pedidoFechado?: string): Promise<boolean> {
-  if (!EQUIPE_WHATSAPP || semResumo(chatId)) return true
+  if (!EQUIPE_WHATSAPP) return true
+  // 23/12: no número sem resumo, o aviso vai pelo caminho comum (avisarEquipe), que manda ao número da equipe.
+  if (semResumo(chatId)) return false
   const { to, phoneId } = splitChat(chatId)
   const waba = wabaPorNumero.get(phoneId) || WABA_ID
   const st = await statusModeloAviso(waba, false, MODELO_AVISO_CADASTRO)
@@ -6314,7 +6316,20 @@ async function enviarAvisoEquipe(chatId: string, pushName?: string, motivo?: str
   if (setor !== 'cadastro' && setor !== 'pendencias' && !/parceri|fornec|compras|comercial/i.test(`${setor ?? ''} ${motivo ?? ''}`))
     agendarLembreteEquipe(chatId, setor === 'pedido-fechado' ? 'pedido' : 'atendimento')
   if (semResumo(chatId)) {
-    console.log(`aviso-equipe: ${chatId} — número sem resumo, a equipe lê a conversa no próprio app (${setor || 'atendimento'})`)
+    // 23/12 (pedido do dono): a conversa segue no app deste número, mas
+    // aprovações, pedidos novos, dúvidas e acompanhamento também vão para o
+    // número da equipe, saindo do outro número da Sophia (o 4442), por Direct Send.
+    const de = [...NUMEROS_ATIVOS].find((n) => !NUMEROS_SEM_RESUMO.has(n))
+    if (de && EQUIPE_WHATSAPP) {
+      const { to } = splitChat(chatId)
+      const partes = partesDoAviso(motivo, setor, pendingOrder.get(chatId))
+      const nome = clientes[chatId]?.nome || pushName || 'não informado'
+      const texto =
+        `🔔 *${partes.titulo}*\n\n👤 Cliente: ${nome}\n📞 Telefone: ${telefoneLegivel(to)}\n\n🧾 Pedido: ${partes.pedido}\n💳 Pagamento: ${partes.pagamento}\n📌 Pendências: ${partes.pendencias}\n\n` +
+        'Responda na própria conversa do cliente, pelo app do WhatsApp Business.'
+      const r = await enviarDirectSend(chatKey(EQUIPE_WHATSAPP, de), texto, 'qg_aviso_equipe', `aviso à equipe · ${setor || 'atendimento'}`, false)
+      console.log(`aviso-equipe: ${chatId} — número sem resumo; ${r.ok ? `aviso enviado a ${EQUIPE_WHATSAPP}` : `aviso não foi (${r.motivo})`} (${setor || 'atendimento'})`)
+    }
     return true
   }
 
