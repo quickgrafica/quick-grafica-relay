@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node --import tsx relay.ts",
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx --test direct-send.test.ts asaas.test.ts"
+    "test": "node --import tsx --test direct-send.test.ts asaas.test.ts rede.test.ts"
   },
   "engines": {
     "node": ">=20"

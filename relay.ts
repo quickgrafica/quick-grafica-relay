@@ -6,6 +6,7 @@ import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from '
 import Anthropic from '@anthropic-ai/sdk'
 import { avisosJaPassados, bloqueioPorErro, codigoCorreios, diasUteis, grupoDoPedido, lerRespostaCobranca, textoLembrete, textoPagamento, textoResumo, linhaRastreio, linkCorreios, sophiaAvisa, corpoDirectSend, falhasDeEnvio, lerRestricao, mesmoNumeroBR, nomeEntrega, perguntaDeSituacao, resumoSituacao, telefoneBR, textoAvisoPedido, type TipoAviso } from './direct-send.js'
 import { baseAsaas, corpoLink, ehPago, lerAmbiente, lerEvento, lerRespostaLink, textoLinkCliente, textoPagoCliente, textoPagoEquipe, textoPerguntaEquipe, tipoCobranca, tokenConfere, type EventoAsaas } from './asaas.js'
+import { redeCaiuAntesDeEnviar } from './rede.js'
 
 // Load .env — real env wins.
 try {
@@ -4812,10 +4813,8 @@ async function waApiUmaVez(
     return { ok: res.ok, redeCaiu: false, resposta: { ok: res.ok, status: res.status, data } }
   } catch (err) {
     console.error(`waApi ${path}: falha de rede:`, err)
-    const nome = (err as { name?: string })?.name ?? ''
-    const codigo = String((err as { cause?: { code?: string } })?.cause?.code ?? '')
-    const tempoEsgotado = nome === 'TimeoutError' || nome === 'AbortError'
-    const redeCaiu = !tempoEsgotado && /ECONNRESET|ECONNREFUSED|EPIPE|ENOTFOUND|EAI_AGAIN|UND_ERR_SOCKET|UND_ERR_CONNECT/.test(codigo)
+    // 23/12: inclui a conexão que nem abriu (ETIMEDOUT do connect), veja rede.ts.
+    const redeCaiu = redeCaiuAntesDeEnviar(err)
     return { ok: false, redeCaiu, resposta: { ok: false, status: 503, data: { error: String(err) } } }
   }
 }
@@ -5724,7 +5723,7 @@ async function statusModeloAviso(waba: string, forcar = false, def: ModeloAviso 
     },
   })
   if (!criado.ok) {
-    console.error('aviso-equipe: Meta recusou criar o modelo:', JSON.stringify(criado.data).slice(0, 400))
+    console.error(`aviso-equipe: Meta recusou criar o modelo "${def.nome}":`, JSON.stringify(criado.data).slice(0, 400))
     // 14/12: "tente em 4 semanas" — a recusa voltava a cada aviso. Recusa que
     // não é passageira só é tentada de novo no dia seguinte.
     const passageira = (criado.data as { error?: { is_transient?: boolean } })?.error?.is_transient !== false
