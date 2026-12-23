@@ -12760,6 +12760,9 @@ interface CobrancaAsaas {
   at: number
   pagoEm?: number
   teste?: boolean
+  // Número da equipe que recebeu a pergunta (23/12: a troca de número deixava a
+  // pergunta antiga sem resposta possível).
+  para?: string
 }
 let asaas: { cobrancas: Record<string, CobrancaAsaas>; eventos: string[] } = { cobrancas: {}, eventos: [] }
 try {
@@ -12804,22 +12807,43 @@ function erroAsaas(data: unknown): string {
 const deAsaas = (): string | undefined => [...NUMEROS_ATIVOS].find((n) => !NUMEROS_SEM_RESUMO.has(n))
 const LINK_ASAAS = /^https:\/\/([a-z0-9-]+\.)*asaas\.com\/\S+$/
 
-async function perguntarLinkAsaas(chatId: string, valor: number, produto: string | undefined, tipo: 'PIX' | 'CREDIT_CARD', pushName?: string, teste = false): Promise<boolean> {
+async function enviarPerguntaLink(ref: string, c: CobrancaAsaas): Promise<{ ok: boolean; motivo?: string }> {
   const de = deAsaas()
-  if (!ASAAS_API_KEY || !NUMERO_ASAAS || !de || !(valor > 0)) return false
-  const ref = randomBytes(5).toString('hex')
-  const info = clientes[chatId]
-  const nome = primeiroNome(info?.nomeDito ?? info?.nome ?? pushName) || undefined
-  asaas.cobrancas[ref] = { chatId, nome, valor: Math.round(valor * 100) / 100, produto, tipo, estado: 'perguntada', at: Date.now(), ...(teste ? { teste } : {}) }
-  if (!salvarAsaas()) return false
-  const cliente = `${nome ?? 'sem nome'} (${telefoneLegivel(splitChat(chatId).to)})`
-  const r = await enviarDirectSend(chatKey(NUMERO_ASAAS, de), textoPerguntaEquipe({ cliente, produto, valor: brl(valor), tipo, teste: ASAAS_TESTE }), 'qg_confirma_link', `asaas ${ref} · pergunta do link`, false, [
+  if (!de || !NUMERO_ASAAS) return { ok: false, motivo: 'sem número' }
+  const cliente = `${c.nome ?? 'sem nome'} (${telefoneLegivel(splitChat(c.chatId).to)})`
+  const r = await enviarDirectSend(chatKey(NUMERO_ASAAS, de), textoPerguntaEquipe({ cliente, produto: c.produto, valor: brl(c.valor), tipo: c.tipo, teste: ASAAS_TESTE }), 'qg_confirma_link', `asaas ${ref} · pergunta do link`, false, [
     { id: `asl|sim|${ref}`, title: 'Pode mandar' },
     { id: `asl|nao|${ref}`, title: 'Não mandar' },
   ])
+  if (r.ok) {
+    c.para = NUMERO_ASAAS
+    salvarAsaas()
+  }
+  return r
+}
+async function perguntarLinkAsaas(chatId: string, valor: number, produto: string | undefined, tipo: 'PIX' | 'CREDIT_CARD', pushName?: string, teste = false): Promise<boolean> {
+  if (!ASAAS_API_KEY || !NUMERO_ASAAS || !deAsaas() || !(valor > 0)) return false
+  const ref = randomBytes(5).toString('hex')
+  const info = clientes[chatId]
+  const nome = primeiroNome(info?.nomeDito ?? info?.nome ?? pushName) || undefined
+  const c: CobrancaAsaas = { chatId, nome, valor: Math.round(valor * 100) / 100, produto, tipo, estado: 'perguntada', at: Date.now(), ...(teste ? { teste } : {}) }
+  asaas.cobrancas[ref] = c
+  if (!salvarAsaas()) return false
+  const r = await enviarPerguntaLink(ref, c)
   console.log(`asaas: ${ref} — ${r.ok ? 'perguntei à equipe se mando o link' : `pergunta não foi (${r.motivo})`} (${brl(valor)}, chatId=${chatId})`)
   return r.ok
 }
+// 23/12: quando o número da equipe muda, as perguntas ainda sem resposta (das
+// últimas 48 h) vão de novo para o número novo, uma vez só.
+async function reenviarPerguntasAsaas(): Promise<void> {
+  if (!ASAAS_API_KEY || !NUMERO_ASAAS) return
+  for (const [ref, c] of Object.entries(asaas.cobrancas)) {
+    if (c.estado !== 'perguntada' || c.teste || Date.now() - c.at > 48 * 3600_000 || c.para === NUMERO_ASAAS) continue
+    const r = await enviarPerguntaLink(ref, c)
+    console.log(`asaas: ${ref} — pergunta ${r.ok ? 'reenviada' : `não reenviada (${r.motivo})`} ao número da equipe atual (${brl(c.valor)})`)
+  }
+}
+if (ASAAS_API_KEY) setTimeout(() => void reenviarPerguntasAsaas().catch((err) => console.error('asaas: reenvio falhou:', err)), 60_000)
 
 async function responderLinkAsaas(resp: { sim: boolean; ref: string }, numero: string): Promise<void> {
   const destino = chatKey(NUMERO_ASAAS, numero)
