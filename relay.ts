@@ -3812,7 +3812,7 @@ const AI_TOOLS: Anthropic.Messages.Tool[] = [
   {
     name: 'calcular_motoboy',
     description:
-      'Valor e tempo do motoboy pela Uber, do escritório até o endereço do cliente. Use quando ele escolher Motoboy/Uber e você tiver o endereço; sem campos, usa o endereço da ficha. Nunca estime o motoboy de cabeça.',
+      'Valor e tempo do motoboy pela Uber, do escritório até o endereço do cliente. Use quando ele escolher Motoboy/Uber e você tiver o endereço; sem campos, usa o endereço da ficha. Endereço que ele digitou na conversa também vale: chame com os campos, sem esperar a ficha. Nunca estime o motoboy de cabeça.',
     input_schema: {
       type: 'object',
       properties: {
@@ -5800,10 +5800,16 @@ const FICHA_FLOW_JSON = {
     },
   ],
 }
-let fichaFlow: { id: string; status: string; at: number } | undefined
+// 24/12 (#957ae6, 4442): o id do fluxo era guardado um só pra todas as contas.
+// Depois de um reinício em que a primeira ficha saiu pelo 0011, o 4442 mandou
+// o fluxo da outra conta e a Meta recusou (131009). Agora é um por conta, como
+// na ficha da arte.
+const fichaCadastroPorConta = new Map<string, { id: string; status: string; at: number }>()
 
 async function garantirFichaCadastro(waba: string): Promise<{ id: string; status: string } | undefined> {
-  if (fichaFlow && (fichaFlow.status === 'PUBLISHED' || Date.now() - fichaFlow.at < 10 * 60 * 1000)) return fichaFlow
+  const salvo = fichaCadastroPorConta.get(waba)
+  if (salvo && (salvo.status === 'PUBLISHED' || Date.now() - salvo.at < 10 * 60 * 1000)) return salvo.id ? salvo : undefined
+  let fichaFlow: { id: string; status: string; at: number }
   const lista = await graphWaba(waba, '/flows?fields=id,name,status')
   if (!lista.ok) {
     console.error('ficha: não consegui consultar os fluxos da conta:', JSON.stringify(lista.data).slice(0, 400))
@@ -5817,7 +5823,8 @@ async function garantirFichaCadastro(waba: string): Promise<{ id: string; status
       else console.error('ficha: Meta recusou publicar a ficha:', JSON.stringify(pub.data).slice(0, 400))
     }
     fichaFlow = { id: achado.id, status: achado.status, at: Date.now() }
-    console.log(`ficha: fluxo "${FICHA_FLOW_NOME}" na conta — status ${achado.status}`)
+    fichaCadastroPorConta.set(waba, fichaFlow)
+    console.log(`ficha: fluxo "${FICHA_FLOW_NOME}" na conta ${waba} — status ${achado.status}`)
     return fichaFlow
   }
   const criado = await graphWaba(waba, '/flows', {
@@ -5826,12 +5833,13 @@ async function garantirFichaCadastro(waba: string): Promise<{ id: string; status
   })
   if (!criado.ok) {
     console.error('ficha: Meta recusou criar a ficha:', JSON.stringify(criado.data).slice(0, 600))
-    fichaFlow = { id: '', status: 'ERRO', at: Date.now() }
+    fichaCadastroPorConta.set(waba, { id: '', status: 'ERRO', at: Date.now() })
     return undefined
   }
   const d = criado.data as { id?: string; validation_errors?: unknown[] }
   if (d.validation_errors?.length) console.error('ficha: avisos da Meta ao criar:', JSON.stringify(d.validation_errors).slice(0, 600))
   fichaFlow = { id: d.id ?? '', status: d.validation_errors?.length ? 'DRAFT' : 'PUBLISHED', at: Date.now() }
+  fichaCadastroPorConta.set(waba, fichaFlow)
   console.log(`ficha: fluxo "${FICHA_FLOW_NOME}" criado na conta ${waba} — ${fichaFlow.status}`)
   return fichaFlow
 }
@@ -5918,6 +5926,8 @@ async function talvezEnviarFicha(chatId: string, modoOuPedido: ModoFicha | boole
     return true
   }
   console.error('ficha: Meta recusou enviar a ficha:', JSON.stringify(r.data).slice(0, 400))
+  // Fluxo que a Meta não aceita mais: na próxima, procura de novo nesta conta.
+  if (/131009|flow_id/.test(JSON.stringify(r.data))) fichaCadastroPorConta.delete(waba)
   return false
 }
 
@@ -9264,7 +9274,17 @@ async function handleWithAI(chatId: string, wamid: string, userText: string, seq
   }
   if (escolheuEntrega(userText) && /correios|sedex/i.test(userText) && !/R\$/.test(userText)) escolheuCorreios.set(chatId, Date.now())
   if (escolheuEntrega(userText) && /motoboy|uber/i.test(userText) && !/correios|sedex|R\$/i.test(userText)) escolheuMotoboy.set(chatId, Date.now())
-  if (escolheuEntrega(userText) && (await talvezEnviarFicha(chatId, 'entrega'))) {
+  if (escolheuEntrega(userText) && /motoboy|uber|correios|sedex/i.test(userText) && !/R\$/.test(userText) && !fichaNestaConversa(chatId)) {
+    if (await talvezEnviarFicha(chatId, 'entrega')) {
+      console.log(`ficha: enviada pela entrega escolhida (chatId=${chatId})`)
+    } else if (!clientes[chatId]?.ficha?.cep) {
+      // 24/12 (#957ae6): a ficha não saiu e a Sophia ficou esperando por ela,
+      // sem cotar o motoboy com o endereço que a cliente digitou.
+      const pede = 'A ficha de endereço não abriu por aqui. Pode me mandar o seu endereço completo, com rua, número, bairro e CEP? Com ele eu já calculo a entrega 🙂'
+      const r = await sendText(chatId, pede)
+      if (r.ok) console.log(`ficha: não saiu, endereço pedido por texto (chatId=${chatId})`)
+    }
+  } else if (escolheuEntrega(userText) && (await talvezEnviarFicha(chatId, 'entrega'))) {
     console.log(`ficha: enviada pela entrega escolhida (chatId=${chatId})`)
   }
   // A deadline the shop can hardly make (chamar_equipe "prazo urgente"): the
