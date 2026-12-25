@@ -2745,6 +2745,7 @@ function quoteSheetVariant(v: SheetVariant, larguraCm: number, alturaCm: number,
     `- ${quantidade} adesivos ÷ ${perSheet} por folha = ${folhas} folha(s), arredondando pra cima`,
     `- Faixa para ${folhas} folha(s): ${ate} folhas a ${brl(tier.price)}/folha`,
     `- TOTAL: ${brl(tier.price * folhas)}`,
+    `- O material já é o deste produto: não pergunte material nem troque pela Folha Adesivo Personalizado, a não ser que o cliente peça outro material.`,
     opcionais.length ? `- Se o cliente pedir um opcional, o total passa a ser: ${opcionais.join('; ')}` : '',
     fechamentoAdesivo(quantidade),
   ]
@@ -2752,6 +2753,10 @@ function quoteSheetVariant(v: SheetVariant, larguraCm: number, alturaCm: number,
     .join('\n')
 }
 
+// O produto próprio de folha (metalizado/transparente com tinta branca,
+// hotstamping) escolhido na conversa, pra um recálculo sem ele não cair na
+// folha comum.
+const produtoFolhaPorChat = new Map<string, { produto: string; at: number }>()
 function quoteSheetStickers(
   larguraCm: number,
   alturaCm: number,
@@ -8054,13 +8059,19 @@ async function runAiTool(tu: Anthropic.Messages.ToolUseBlock, chatId: string, pu
   try {
     const input = (tu.input ?? {}) as Record<string, unknown>
     if (tu.name === 'calcular_folha_adesivo') {
-      return quoteSheetStickers(
-        Number(input.largura_cm),
-        Number(input.altura_cm),
-        Number(input.quantidade),
-        typeof input.material === 'string' && input.material.trim() ? input.material : undefined,
-        typeof input.produto === 'string' && input.produto.trim() ? input.produto : undefined,
-      )
+      const material = typeof input.material === 'string' && input.material.trim() ? input.material : undefined
+      let produto = typeof input.produto === 'string' && input.produto.trim() ? input.produto : undefined
+      // 25/12 (#72e778): metalizado com tinta branca cotado certo (R$ 29,90), e
+      // depois do "Não, só isso" a Sophia chamou de novo sem o produto, "corrigiu"
+      // pra papel adesivo e perguntou o material. O produto próprio da conversa
+      // vale até o cliente escolher outro material.
+      const salvo = produtoFolhaPorChat.get(chatId)
+      if (produto && sheetVariantFor(produto, material)) produtoFolhaPorChat.set(chatId, { produto, at: Date.now() })
+      else if (!produto && !material && salvo && Date.now() - salvo.at < NOVA_CONVERSA_GAP_MS) {
+        produto = salvo.produto
+        console.log(`folha: mantive "${salvo.produto}" no recálculo sem produto (chatId=${chatId})`)
+      } else if (material && !produto) produtoFolhaPorChat.delete(chatId)
+      return quoteSheetStickers(Number(input.largura_cm), Number(input.altura_cm), Number(input.quantidade), material, produto)
     }
     if (tu.name === 'calcular_adesivo_dtf') {
       return quoteDtfUv(Number(input.largura_cm), Number(input.altura_cm), Number(input.quantidade))
