@@ -6690,12 +6690,22 @@ async function verificarLembreteRapido(): Promise<void> {
     let ultimoIn = -1
     for (let i = idx; i >= 0; i--) if (log[i].chatId === chatId && log[i].direction === 'in') { ultimoIn = i; break }
     if (ultimoIn < 0 || DESISTIU.test(log[ultimoIn].text)) continue
-    if (log.slice(ultimoIn).some((e) => e.chatId === chatId && (e.origem === 'eco' || e.text.toLowerCase().includes(RAPIDO_MARCA)))) continue
+    // 23-25/12: a retomada das 20 h termina com os botões de fechar, e 15 min
+    // depois o lembrete rápido via nela um orçamento parado e mandava outra.
+    if (log.slice(ultimoIn).some((e) => e.chatId === chatId && (e.origem === 'eco' || e.text.toLowerCase().includes(RAPIDO_MARCA) || e.text.toLowerCase().includes(RETOMADA_MARCA)))) continue
     const nome = nomeDoCliente(chatId)
     const r = await offersOrderButtons(chatId, `${nome ? `${nome}, f` : 'F'}icou alguma dúvida no orçamento? Se estiver tudo certo, já posso fechar seu pedido. 🙂`)
     if (r.ok) console.log(`lembrete-rapido: ${chatId} parado há ${Math.round(parado / 60000)} min — mensagem enviada`)
     else console.error(`lembrete-rapido: ${chatId} falhou:`, JSON.stringify(r.data).slice(0, 200))
   }
+}
+
+// Um R$ que não está numa linha de entrega (retirada, taxa, frete, motoboy,
+// Correios), ou o total do resumo.
+const LINHA_ENTREGA = /retir|shopping|oiapoque|taxa|frete|entrega|motoboy|uber|correios|sedex|\bpac\b|jadlog|total express|envio/i
+function temValorDeProduto(texto: string): boolean {
+  if (/total:?\s*\*?\s*R\$\s*\d/i.test(texto)) return true
+  return texto.split(/\n|⏎|(?<=[.!?])\s+/).some((l) => /R\$\s*\d/.test(l) && !LINHA_ENTREGA.test(l))
 }
 
 async function verificarRetomadas(): Promise<void> {
@@ -6723,7 +6733,10 @@ async function verificarRetomadas(): Promise<void> {
     const chave = `${chatId}|${tIn}`
     if (retomadasTentadas.has(chave)) continue
     const depois = entradas.slice(i + 1)
-    if (!depois.some((e) => e.direction === 'out' && !e.origem && /R\$\s*\d/.test(e.text))) continue
+    // 24/12 (canvas do Renato): o único R$ da conversa era a taxa de retirada
+    // no shopping, e a retomada disse "o orçamento que te passei". Agora só
+    // conta um valor que não seja de entrega.
+    if (!depois.some((e) => e.direction === 'out' && !e.origem && temValorDeProduto(e.text))) continue
     if (depois.some((e) => e.origem === 'eco' || e.text.toLowerCase().includes(RETOMADA_MARCA))) continue
     if (entradas.some((e) => e.direction === 'in' && (e.text.includes('Fechar pedido') || DESISTIU.test(e.text)))) continue
     retomadasTentadas.add(chave)
