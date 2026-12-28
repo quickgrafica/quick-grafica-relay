@@ -4448,10 +4448,47 @@ function clienteContext(chatId: string): string | undefined {
     // seguir com os 100 adesivos...") because these notes read like an open
     // task. They are background only; the customer decides what we talk about.
     partes.push(
-      `Notas de atendimentos anteriores (só pra não perguntar de novo o que já sabe — não puxe esses assuntos; fale de pedido antigo só se o cliente falar): ${info.notas.join(' | ')}`,
+      // 28/12 (Talita): a Sophia puxou "o orçamento das 25 folhas A4" no
+      // cumprimento e, na mensagem seguinte, disse que não tinha esse registro.
+      // As notas são fatos reais das conversas anteriores, não suposições.
+      `Notas de atendimentos anteriores, feitas por você com este cliente (são registros reais). Não puxe esses assuntos sozinha; fale de pedido antigo só se o cliente falar. Quando ele falar (retomar, um valor, um pedido), use estas notas e nunca diga que não tem esse registro: ${info.notas.join(' | ')}`,
     )
   }
   return partes.join(' ')
+}
+
+// 28/12 (Nana): em 22/12 a equipe passou R$ 59,90 por tripé no próprio chat.
+// Seis dias depois a cliente voltou falando "são os de 59 cada", e a Sophia
+// respondeu "não achei R$ 59" — o histórico recomeça depois de 6 h de silêncio
+// (buildHistory) e ela não via nada da conversa anterior. As últimas linhas da
+// conversa anterior entram agora como registro, para ela não negar o que a
+// própria Quick já disse.
+const CONVERSA_ANTERIOR_MAX_DIAS = 14
+const CONVERSA_ANTERIOR_LINHAS = 14
+function conversaAnteriorContext(chatId: string, beforeSeq: number): string | undefined {
+  const entries = log.filter((e) => e.chatId === chatId && (e.seq ?? 0) < beforeSeq)
+  let ini = -1
+  for (let i = entries.length - 1; i > 0; i--) {
+    if (entries[i].timestamp - entries[i - 1].timestamp > NOVA_CONVERSA_GAP_MS) {
+      ini = i
+      break
+    }
+  }
+  if (ini <= 0) return undefined
+  const anterior = entries.slice(0, ini)
+  const ultima = anterior[anterior.length - 1]
+  if (!ultima || Date.now() - ultima.timestamp > CONVERSA_ANTERIOR_MAX_DIAS * 24 * 60 * 60 * 1000) return undefined
+  const fmt = new Intl.DateTimeFormat('pt-BR', { timeZone: 'America/Sao_Paulo', day: '2-digit', month: '2-digit' })
+  const linhas = anterior.slice(-CONVERSA_ANTERIOR_LINHAS).map((e) => {
+    const quem = e.direction === 'in' ? 'cliente' : e.origem === 'eco' ? 'equipe' : 'Sophia'
+    const texto = e.text.replace(/\s+/g, ' ').trim()
+    return `${quem}: ${texto.length > 180 ? `${texto.slice(0, 180)}…` : texto}`
+  })
+  return (
+    `Final da conversa anterior com este cliente (${fmt.format(ultima.timestamp)}), só como registro — é passado, não puxe o assunto sozinha:\n${linhas.join('\n')}\n` +
+    'Se o cliente falar dessa conversa (retomar, um valor, um combinado), use este registro e nunca diga que não tem o histórico ou que não achou o valor. ' +
+    'Valor ou combinado que a equipe passou (linhas "equipe") é o que a equipe ofereceu a ele: confirme o que ela disse, não troque pela tabela, e chame a equipe pra fechar.'
+  )
 }
 
 // The ad that brought this customer in, if it was recent. Framed as a hint,
@@ -9998,6 +10035,8 @@ async function handleWithAIInterno(
     }
     const memoria = clienteContext(chatId)
     if (memoria) extras.push({ type: 'text', text: memoria })
+    const anterior = conversaAnteriorContext(chatId, seq)
+    if (anterior) extras.push({ type: 'text', text: anterior })
     const carrinho = itensDoPedidoContext(chatId)
     if (carrinho) extras.push({ type: 'text', text: carrinho })
     const prazo = prazoCombinado(chatId, seq)
