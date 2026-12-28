@@ -4159,7 +4159,7 @@ async function avisarClienteQueChamouDeNovo(chatId: string, desde: number, pushN
   const oi = nome ? `${nome}, ` : ''
   const texto = !horarioDeAtendimento()
     ? emRecesso()
-      ? `${oi}já chamei o atendente de novo. Estamos em férias coletivas e a equipe volta ${proximaAbertura()}; eles te respondem por aqui. 🙂`
+      ? `${oi}já chamei o atendente de novo. Estamos em férias coletivas e a equipe volta ${proximaAbertura()}; eles te respondem por aqui.${plantaoRecesso(chatId)} 🙂`
       : `${oi}já chamei o atendente de novo. A equipe atende de segunda a sexta, das 8h30 às 18h30, e volta ${proximaAbertura()}; eles te respondem por aqui. 🙂`
     : `${oi}já chamei o atendente de novo, ele te responde por aqui. 🙂`
   const r = await sendText(chatId, texto)
@@ -5369,7 +5369,8 @@ function avisoRecesso(agora = new Date()): string | undefined {
       `Férias coletivas em curso: a produção, a retirada e a equipe voltam em ${r.volta}. ` +
       'Você atende, cota e fecha pedidos normalmente, com os botões de fechar e o pagamento como sempre. ' +
       `O prazo de produção conta em dias úteis a partir de ${r.volta}: ao passar o prazo, diga que a produção começa em ${r.volta} e conte os dias úteis dali (ex.: 2 a 5 dias úteis = pronto entre o 2º e o 5º dia útil a partir de ${r.volta}). ` +
-      `Nunca prometa nada pronto, retirado ou enviado antes de ${r.volta}. Diga isso numa frase clara e gentil, uma vez na conversa.`
+      `Nunca prometa nada pronto, retirado ou enviado antes de ${r.volta}. Diga isso numa frase clara e gentil, uma vez na conversa. ` +
+      `Quando passar o cliente pra equipe, a equipe responde a partir de ${r.volta}, às 8h30. Se ele disse que é urgente, diga que, como estamos em férias coletivas, você vai ver se tem algum atendente disponível; nunca prometa que alguém responde antes.`
     )
   }
   return (
@@ -5617,7 +5618,7 @@ async function enviarLembreteEquipe(chatId: string, tipo: 'pedido' | 'atendiment
   const oi = nome ? `${nome}, ` : ''
   const texto = !horarioDeAtendimento()
     ? emRecesso()
-      ? `${oi}estamos em férias coletivas e a equipe volta ${proximaAbertura()}. Já deixei tudo anotado e eles te respondem por aqui assim que voltarem. 🙂`
+      ? `${oi}estamos em férias coletivas e a equipe volta ${proximaAbertura()}. Já deixei tudo anotado e eles te respondem por aqui assim que voltarem.${plantaoRecesso(chatId)} 🙂`
       : `${oi}nossa equipe atende de segunda a sexta, das 8h30 às 18h30, e volta ${proximaAbertura()}. Já deixei tudo anotado e eles te respondem por aqui. 🙂`
     : tipo === 'pedido'
       ? `${oi}seu pedido já está com a equipe — eles te chamam por aqui pra combinar pagamento e arte. Qualquer dúvida, é só me falar. 🙂`
@@ -6545,7 +6546,7 @@ async function mandarParaAtendente(chatId: string, replyTo?: string, pushName?: 
     chatId,
     dentro
       ? 'Prontinho! É só tocar no botão abaixo que você vai direto pro WhatsApp do nosso atendente. Obrigada por falar comigo, e se precisar de qualquer coisa, é só me chamar aqui. 😊'
-      : `Prontinho! É só tocar no botão abaixo que você vai direto pro WhatsApp do nosso atendente. ${emRecesso() ? 'Estamos em férias coletivas, e ele' : 'Agora estamos fora do horário, e ele'} responde ${proximaAbertura()}. Obrigada por falar comigo, e se precisar de qualquer coisa, é só me chamar aqui. 😊`,
+      : `Prontinho! É só tocar no botão abaixo que você vai direto pro WhatsApp do nosso atendente. ${emRecesso() ? 'Estamos em férias coletivas, e ele' : 'Agora estamos fora do horário, e ele'} responde ${proximaAbertura()}.${plantaoRecesso(chatId)} Obrigada por falar comigo, e se precisar de qualquer coisa, é só me chamar aqui. 😊`,
     replyTo,
   )
   if (foi) linkAtendenteEm.set(chatId, Date.now())
@@ -6587,7 +6588,7 @@ async function enviarLinkAposAviso(chatId: string, tipo: TipoLink, pushName?: st
     return
   }
   // 15/12: mais curta, em linhas separadas, e o obrigada só no fim.
-  const fora = horarioDeAtendimento() ? '' : ` ${emRecesso() ? 'Estamos em férias coletivas, e a equipe' : 'Agora estamos fora do horário, e a equipe'} responde ${proximaAbertura()}.`
+  const fora = horarioDeAtendimento() ? '' : ` ${emRecesso() ? 'Estamos em férias coletivas, e a equipe' : 'Agora estamos fora do horário, e a equipe'} responde ${proximaAbertura()}.${plantaoRecesso(chatId)}`
   if (semResumo(chatId)) {
     // Sem botão pra outro WhatsApp: a equipe continua aqui mesmo.
     if ((avisoAquiEm.get(chatId) ?? 0) >= ini) return
@@ -9070,6 +9071,16 @@ function prazoCombinado(chatId: string, seq: number): string | undefined {
 // 14/12 22h07: a "Prazo normal" from the test an hour earlier skipped the
 // deadline question. Only what was said since this conversation began counts:
 // the last greeting with buttons, the last closed order, or 6 hours ago.
+// 28/12, pedido do dono: nas férias a Sophia mantém "a equipe responde dia
+// 04/01", mas, quando o cliente disse que é urgente, avisa que vai ver se tem
+// algum atendente disponível. Não promete que alguém responde antes.
+function urgenteNaConversa(chatId: string): boolean {
+  const ini = inicioDaConversa(chatId, Number.MAX_SAFE_INTEGER)
+  return log.some((e) => e.chatId === chatId && e.direction === 'in' && e.timestamp >= ini && /urgen/i.test(e.text))
+}
+function plantaoRecesso(chatId: string): string {
+  return emRecesso() && urgenteNaConversa(chatId) ? ' Como é urgente, vou ver se tem algum atendente disponível pra te responder antes.' : ''
+}
 function inicioDaConversa(chatId: string, seq: number): number {
   let ini = Math.max(Date.now() - NOVA_CONVERSA_GAP_MS, recentlyClosed.get(chatId) ?? 0)
   for (let i = log.length - 1; i >= 0; i--) {
@@ -9256,7 +9267,7 @@ async function insistiuDescontoPix(chatId: string, replyTo?: string, pushName?: 
   }
   neg.nivel = 3
   console.log(`pix: cliente quer mais que 5% — atendente (chatId=${chatId})`)
-  const quando = horarioDeAtendimento() ? '' : ` ${emRecesso() ? 'Estamos em férias coletivas, e ele' : 'Agora estamos fora do horário, e ele'} responde ${proximaAbertura()}.`
+  const quando = horarioDeAtendimento() ? '' : ` ${emRecesso() ? 'Estamos em férias coletivas, e ele' : 'Agora estamos fora do horário, e ele'} responde ${proximaAbertura()}.${plantaoRecesso(chatId)}`
   await avisarEquipe(chatId, pushName, `💬 Cliente pediu desconto maior que 5% no Pix (total do pedido ${brl(neg.total)})`, undefined, { semLink: true })
   const foi = await enviarBotaoAtendente(
     chatId,
