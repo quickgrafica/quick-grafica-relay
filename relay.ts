@@ -7986,6 +7986,8 @@ function scheduleBurst(chatId: string, wamid: string, text: string, seq: number,
 
 // Avoids double-replying if Meta retries a webhook delivery (e.g. because our
 // response took a while while the AI was thinking).
+const naoSuportadaRespondida = new Map<string, number>()
+const NAO_SUPORTADA_SILENCIO_MS = 15 * 60 * 1000
 const processedForAI = new Set<string>()
 const MAX_PROCESSED_FOR_AI = 5000
 
@@ -10779,6 +10781,17 @@ function parseMessages(payload: WaWebhookPayload): Promise<void>[] {
           if (descartar) {
             console.log(`entrada: mensagem ${descartar} em ${chatId} — Sophia não respondeu de novo`)
             continue
+          }
+          // 28/12 (#42f809): 12 mensagens que o WhatsApp não entrega pra API
+          // ("unsupported") viraram 11 respostas quase iguais em 2 minutos.
+          // A Sophia responde a primeira e fica quieta nas seguintes por 15 min.
+          if (logText.startsWith('(unsupported')) {
+            const antes = naoSuportadaRespondida.get(chatId)
+            if (antes && Date.now() - antes < NAO_SUPORTADA_SILENCIO_MS) {
+              console.log(`entrada: mais uma mensagem não suportada em ${chatId} — Sophia já pediu pra escrever, não respondeu de novo`)
+              continue
+            }
+            naoSuportadaRespondida.set(chatId, Date.now())
           }
 
           if (msg.type === 'button' && msg.button?.payload?.startsWith('wiz|')) {
