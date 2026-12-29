@@ -5370,7 +5370,7 @@ function avisoRecesso(agora = new Date()): string | undefined {
       'Você atende, cota e fecha pedidos normalmente, com os botões de fechar e o pagamento como sempre. ' +
       `O prazo de produção conta em dias úteis a partir de ${r.volta}: ao passar o prazo, diga que a produção começa em ${r.volta} e conte os dias úteis dali (ex.: 2 a 5 dias úteis = pronto entre o 2º e o 5º dia útil a partir de ${r.volta}). ` +
       `Nunca prometa nada pronto, retirado ou enviado antes de ${r.volta}. Diga isso numa frase clara e gentil, uma vez na conversa. ` +
-      `Quando passar o cliente pra equipe, a equipe responde a partir de ${r.volta}, às 8h30. Se ele disse que é urgente, diga que, como estamos em férias coletivas, você vai ver se tem algum atendente disponível; nunca prometa que alguém responde antes.`
+      `Quando passar o cliente pra equipe, a equipe responde a partir de ${r.volta}, às 8h30. Se ele disse que é urgente, tem data até a primeira semana depois de ${r.volta} ou pergunta se alguém responde nas férias, diga numa frase que, como estamos em férias coletivas, você vai ver se tem algum atendente disponível. Nunca prometa que alguém responde antes, nem diga que ninguém vai atender.`
     )
   }
   return (
@@ -9074,9 +9074,45 @@ function prazoCombinado(chatId: string, seq: number): string | undefined {
 // 28/12, pedido do dono: nas férias a Sophia mantém "a equipe responde dia
 // 04/01", mas, quando o cliente disse que é urgente, avisa que vai ver se tem
 // algum atendente disponível. Não promete que alguém responde antes.
+// 29/12 (Giusepe): ele nunca escreveu "urgente". Disse que o evento era dia
+// 7 de janeiro e perguntou se a equipe responde nas férias; a própria Sophia
+// marcou o caso como urgente, mas a frase não saiu. Agora conta como urgente
+// também: data até a primeira semana depois da volta, pergunta se alguém
+// atende nas férias, ou a Sophia ter dito que marcou como urgente.
+const MESES_PT: Record<string, number> = { janeiro: 1, dezembro: 12 }
+function dataDoClienteAteAVolta(texto: string): boolean {
+  if (!RECESSO_INICIO || !RECESSO_FIM) return false
+  const t = texto.toLowerCase()
+  let dia = 0
+  let mes = 0
+  const barra = t.match(/\b(\d{1,2})\s*\/\s*(\d{1,2})\b/)
+  const porExtenso = t.match(/\bdia\s+(\d{1,2})(?:\s+de\s+([a-zç]+))?/)
+  if (barra) {
+    dia = Number(barra[1])
+    mes = Number(barra[2])
+  } else if (porExtenso) {
+    dia = Number(porExtenso[1])
+    mes = porExtenso[2] ? MESES_PT[porExtenso[2]] ?? 0 : dia >= 15 ? 12 : 1
+  }
+  if (!dia || dia > 31 || (mes !== 1 && mes !== 12)) return false
+  const ano = mes === 12 ? RECESSO_INICIO.slice(0, 4) : RECESSO_FIM.slice(0, 4)
+  const iso = `${ano}-${String(mes).padStart(2, '0')}-${String(dia).padStart(2, '0')}`
+  const limite = new Date(`${RECESSO_FIM}T12:00:00-03:00`)
+  limite.setDate(limite.getDate() + 7)
+  return iso >= RECESSO_INICIO && iso <= limite.toISOString().slice(0, 10)
+}
 function urgenteNaConversa(chatId: string): boolean {
   const ini = inicioDaConversa(chatId, Number.MAX_SAFE_INTEGER)
-  return log.some((e) => e.chatId === chatId && e.direction === 'in' && e.timestamp >= ini && /urgen/i.test(e.text))
+  return log.some(
+    (e) =>
+      e.chatId === chatId &&
+      e.timestamp >= ini &&
+      (e.direction === 'in'
+        ? /urgen|o mais r[aá]pido|quanto antes|pra ontem/i.test(e.text) ||
+          /(respond|atend)\w*[^?]{0,40}(f[eé]rias|recesso)|(f[eé]rias|recesso)[^?]{0,40}(respond|atend)/i.test(e.text) ||
+          dataDoClienteAteAVolta(e.text)
+        : e.origem !== 'eco' && /marcad[oa] como urgente|pedido urgente|entendi, é urgente/i.test(e.text)),
+  )
 }
 function plantaoRecesso(chatId: string): string {
   return emRecesso() && urgenteNaConversa(chatId) ? ' Como é urgente, vou ver se tem algum atendente disponível pra te responder antes.' : ''
