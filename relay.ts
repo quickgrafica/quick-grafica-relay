@@ -9117,6 +9117,24 @@ function urgenteNaConversa(chatId: string): boolean {
 function plantaoRecesso(chatId: string): string {
   return emRecesso() && urgenteNaConversa(chatId) ? ' Como é urgente, vou ver se tem algum atendente disponível pra te responder antes.' : ''
 }
+// 29/12 (#16d130, 0011): a cliente tocou em "É urgente" e a Sophia, na
+// própria resposta, disse que a equipe responde a partir de 04/01 sem a frase
+// que o dono pediu em 28/12. A instrução sozinha não garante: quando a conversa
+// é urgente e a resposta fala da equipe ou da volta, o relay põe a frase logo
+// depois dessa menção, uma vez por conversa.
+const FRASE_PLANTAO = 'Como é urgente e estamos em férias coletivas, vou ver se tem algum atendente disponível pra te responder antes.'
+function comPlantaoDeUrgencia(chatId: string, texto: string): string {
+  if (!texto || !emRecesso() || /atendente dispon[ií]vel/i.test(texto)) return texto
+  if (!urgenteNaConversa(chatId)) return texto
+  const ini = inicioDaConversa(chatId, Number.MAX_SAFE_INTEGER)
+  if (log.some((e) => e.chatId === chatId && e.direction === 'out' && e.timestamp >= ini && /atendente dispon[ií]vel/i.test(e.text))) return texto
+  const m = texto.match(/[^.!?\n]*(equipe|atendente)[^.!?\n]*[.!?]/i) ?? texto.match(/[^.!?\n]*0?4\/01[^.!?\n]*[.!?]/i)
+  if (!m || m.index === undefined) return texto
+  const fim = m.index + m[0].length
+  console.log(`ferias: ${chatId} urgente — pus a frase de ver se tem atendente disponível`)
+  const frase = /f[eé]rias coletivas/i.test(texto) ? 'Como é urgente, vou ver se tem algum atendente disponível pra te responder antes.' : FRASE_PLANTAO
+  return `${texto.slice(0, fim)} ${frase}${texto.slice(fim)}`
+}
 function inicioDaConversa(chatId: string, seq: number): number {
   let ini = Math.max(Date.now() - NOVA_CONVERSA_GAP_MS, recentlyClosed.get(chatId) ?? 0)
   for (let i = log.length - 1; i >= 0; i--) {
@@ -10161,6 +10179,7 @@ async function handleWithAIInterno(
         replyText = semSaudacaoRepetida(chatId, replyText, seq)
         replyText = semPerguntaDeArteRepetida(chatId, replyText, seq)
         replyText = semLinkPrometido(chatId, replyText)
+        replyText = comPlantaoDeUrgencia(chatId, replyText)
         // 14/12 21h43: os 1.000 folders sumiram do resumo (o Haiku não seguiu
         // a lista de itens guardados) e o pedido fechou só com o cartão. O
         // resumo que deixa de fora um item guardado volta pra ser refeito,
