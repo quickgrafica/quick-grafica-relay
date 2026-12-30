@@ -6,6 +6,7 @@ import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from '
 import Anthropic from '@anthropic-ai/sdk'
 import { avisosJaPassados, bloqueioPorErro, codigoCorreios, diasUteis, grupoDoPedido, lerRespostaCobranca, textoLembrete, textoPagamento, textoResumo, linhaRastreio, linkCorreios, sophiaAvisa, corpoDirectSend, falhasDeEnvio, lerRestricao, mesmoNumeroBR, nomeEntrega, perguntaDeSituacao, resumoSituacao, telefoneBR, textoAvisoPedido, type TipoAviso } from './direct-send.js'
 import { baseAsaas, corpoLink, ehPago, lerAmbiente, lerEvento, lerRespostaLink, textoLinkCliente, textoPagoCliente, textoPagoEquipe, textoPerguntaEquipe, tipoCobranca, tokenConfere, type EventoAsaas } from './asaas.js'
+import { FICHA_SOB_CONSULTA, isSobConsulta, tirarPrecoSobConsulta } from './sob-consulta.js'
 
 // Load .env — real env wins.
 try {
@@ -1689,7 +1690,7 @@ async function loadCatalogFromApi(forcar = false): Promise<{ ok: boolean; produt
       all.push(...next.produtos)
     }
 
-    const usable = all.filter(
+    const usable = all.map(tirarPrecoSobConsulta).filter(
       (p) =>
         p &&
         typeof p.titulo === 'string' &&
@@ -1697,7 +1698,10 @@ async function loadCatalogFromApi(forcar = false): Promise<{ ok: boolean; produt
         !PRODUTOS_DESCARTADOS.has(normalize(p.titulo.trim())) &&
         !isArchived(p) &&
         !isHidden(p) &&
-        (priceTiers(p).length > 0 || m2Config(p) !== null || asArray<ApiVariation>(p.variacoes).length > 0),
+        (isSobConsulta(p.titulo) ||
+          priceTiers(p).length > 0 ||
+          m2Config(p) !== null ||
+          asArray<ApiVariation>(p.variacoes).length > 0),
     )
     if (usable.length === 0) throw new Error('a API respondeu, mas sem produtos utilizáveis')
     hiddenSkipped = all.filter((p) => p && !isArchived(p) && isHidden(p)).length
@@ -1841,7 +1845,9 @@ function describeApiEntry(e: CatalogEntry, p: ApiProduct): string {
 
   const tiers = priceTiers(p)
   const regras = priceRules(p)
-  if (tiers.length) {
+  if (isSobConsulta(p.titulo)) {
+    lines.push(FICHA_SOB_CONSULTA)
+  } else if (tiers.length) {
     const foco = faixasPerto(tiers, quantidadeFoco)
     lines.push(
       foco.length < tiers.length
@@ -1971,7 +1977,10 @@ function describeEntry(e: CatalogEntry): string {
   if (fixed) lines.push(`FIXO: ${fixed}`)
   if (thisOne) lines.push(`ESTA VERS\u00c3O: ${thisOne}`)
   const priceText: string[] = []
-  for (const p of f.priceLines) {
+  // A cópia estática (usada quando a API está fora) ainda tem o preço antigo.
+  const sobConsulta = isSobConsulta(e.heading)
+  if (sobConsulta) lines.push(FICHA_SOB_CONSULTA)
+  for (const p of sobConsulta ? [] : f.priceLines) {
     const line = p
       .replace(/^Pre\u00e7o por quantidade:/i, 'PRE\u00c7O:')
       .replace(/^Pre\u00e7o:/i, 'PRE\u00c7O:')
@@ -2023,7 +2032,7 @@ function describeEntry(e: CatalogEntry): string {
   for (const v of variations) choices.push(`[${v.key}] ${v.values.join('; ')}`)
   lines.push(choices.length ? `ESCOLHAS: ${choices.join(' || ')}` : 'ESCOLHAS: NENHUMA')
 
-  const conflicts = conflictingPrices(e)
+  const conflicts = sobConsulta ? [] : conflictingPrices(e)
   if (conflicts.length) {
     lines.push(
       `\u26a0\ufe0f PRE\u00c7O EM CONFLITO: o cat\u00e1logo tem outra(s) tabela(s) de pre\u00e7o para exatamente esta mesma ficha \u2014 ${conflicts.join(' | ')}. ` +
