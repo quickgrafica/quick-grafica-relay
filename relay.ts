@@ -6,6 +6,7 @@ import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from '
 import Anthropic from '@anthropic-ai/sdk'
 import { avisosJaPassados, bloqueioPorErro, codigoCorreios, diasUteis, grupoDoPedido, lerRespostaCobranca, textoLembrete, textoPagamento, textoResumo, linhaRastreio, linkCorreios, sophiaAvisa, corpoDirectSend, falhasDeEnvio, lerRestricao, mesmoNumeroBR, nomeEntrega, perguntaDeSituacao, resumoSituacao, telefoneBR, textoAvisoPedido, type TipoAviso } from './direct-send.js'
 import { baseAsaas, corpoLink, ehPago, lerAmbiente, lerEvento, lerRespostaLink, textoLinkCliente, textoPagoCliente, textoPagoEquipe, textoPerguntaEquipe, tipoCobranca, tokenConfere, type EventoAsaas } from './asaas.js'
+import { inicioNasEntradas, LINHA_ENTREGA, NOVA_CONVERSA_GAP_MS, valorDasSaidas } from './conversa.js'
 
 // Load .env — real env wins.
 try {
@@ -3453,6 +3454,9 @@ const UBER_RETIRADA = {
 }
 const UBER_CACHE_MS = 10 * 60 * 1000
 const motoboyCache = new Map<string, { at: number; texto: string }>()
+// Endereço que a Uber recusou por estar fora do raio: não pergunta de novo no dia.
+const UBER_FORA_DA_AREA_MS = 12 * 60 * 60 * 1000
+const motoboyForaDaArea = new Map<string, number>()
 let uberToken: { valor: string; expira: number } | undefined
 
 async function tokenUber(renovar = false): Promise<string> {
@@ -3542,6 +3546,10 @@ async function cotarMotoboy(dado: EnderecoMotoboy, ficha?: FichaCadastro): Promi
   const corpo = JSON.stringify({ pickup_address: JSON.stringify(UBER_RETIRADA), dropoff_address: JSON.stringify(entrega) })
   const guardado = motoboyCache.get(corpo)
   if (guardado && Date.now() - guardado.at < UBER_CACHE_MS) return guardado.texto
+  const fora = motoboyForaDaArea.get(corpo)
+  if (fora && Date.now() - fora < UBER_FORA_DA_AREA_MS) {
+    return `A Uber não atende esse endereço pelo motoboy (CEP ${cepFmt}, fora do raio de entrega). ${MOTOBOY_SEM_COTACAO}`
+  }
   const url = `https://api.uber.com/v1/customers/${encodeURIComponent(UBER_CUSTOMER_ID)}/delivery_quotes`
   let data: Record<string, unknown> = {}
   try {
@@ -3562,7 +3570,13 @@ async function cotarMotoboy(dado: EnderecoMotoboy, ficha?: FichaCadastro): Promi
         const codigo = String(data.code ?? '')
         console.error(`uber: cotação HTTP ${res.status} (CEP ${cep.slice(0, 5)}xxx) ${codigo}: ${bruto.slice(0, 300)}`)
         if (/undeliverable|unknown_location|address|invalid_params/i.test(codigo)) {
-          return `A Uber não atende esse endereço pelo motoboy agora (CEP ${cepFmt}). ${MOTOBOY_SEM_COTACAO}`
+          // 29/12 20h43-20h45: o mesmo endereço fora do raio da Uber foi cotado
+          // 4 vezes em 2 minutos (ficha, "Não, só isso", quantidade, "Não, só
+          // isso"). A resposta não muda: fica guardada pelo dia.
+          const texto = `A Uber não atende esse endereço pelo motoboy (CEP ${cepFmt}, fora do raio de entrega). ${MOTOBOY_SEM_COTACAO}`
+          for (const [k, t] of motoboyForaDaArea) if (Date.now() - t > UBER_FORA_DA_AREA_MS) motoboyForaDaArea.delete(k)
+          motoboyForaDaArea.set(corpo, Date.now())
+          return texto
         }
         return `A cotação do motoboy falhou agora. ${MOTOBOY_SEM_COTACAO}`
       }
@@ -4270,7 +4284,7 @@ const MAX_NOTAS_POR_CLIENTE = 12
 // A gap longer than this counts as a new conversation for the "já falamos N
 // vezes" counter — it's just a courtesy number for tone, nothing depends on
 // it being exact.
-const NOVA_CONVERSA_GAP_MS = 6 * 60 * 60 * 1000
+// NOVA_CONVERSA_GAP_MS (6 h) vem de conversa.ts.
 // 03/12: a Sophia se apresenta como assistente virtual no primeiro contato e
 // quando o cliente volta depois de 30 dias — não em toda conversa.
 const APRESENTAR_DE_NOVO_MS = 30 * 24 * 60 * 60 * 1000
@@ -4465,15 +4479,23 @@ function clienteContext(chatId: string): string | undefined {
 // própria Quick já disse.
 const CONVERSA_ANTERIOR_MAX_DIAS = 14
 const CONVERSA_ANTERIOR_LINHAS = 14
+// 30/12 (revisão): as duas funções abaixo procuravam o último silêncio longo só
+// ENTRE as mensagens antigas. Na primeira mensagem depois de 6 h, o silêncio
+// que conta é o de agora, e ele ficava de fora: o histórico trazia a conversa
+// anterior inteira como se fosse a atual (e na segunda mensagem ela sumia), e
+// o "final da conversa anterior" mostrava a de antes dela, ou nada.
+// Momento da mensagem que está sendo respondida (a primeira do lote).
+function momentoDaMensagem(chatId: string, seq: number): number {
+  for (let i = log.length - 1; i >= 0; i--) {
+    const e = log[i]
+    if (e.chatId === chatId && e.seq === seq) return e.timestamp
+  }
+  return Date.now()
+}
+// Onde começa a conversa atual: inicioNasEntradas, em conversa.ts.
 function conversaAnteriorContext(chatId: string, beforeSeq: number): string | undefined {
   const entries = log.filter((e) => e.chatId === chatId && (e.seq ?? 0) < beforeSeq)
-  let ini = -1
-  for (let i = entries.length - 1; i > 0; i--) {
-    if (entries[i].timestamp - entries[i - 1].timestamp > NOVA_CONVERSA_GAP_MS) {
-      ini = i
-      break
-    }
-  }
+  const ini = inicioNasEntradas(entries, momentoDaMensagem(chatId, beforeSeq))
   if (ini <= 0) return undefined
   const anterior = entries.slice(0, ini)
   const ultima = anterior[anterior.length - 1]
@@ -6745,7 +6767,7 @@ async function verificarLembreteRapido(): Promise<void> {
 
 // Um R$ que não está numa linha de entrega (retirada, taxa, frete, motoboy,
 // Correios), ou o total do resumo.
-const LINHA_ENTREGA = /retir|shopping|oiapoque|taxa|frete|entrega|motoboy|uber|correios|sedex|\bpac\b|jadlog|total express|envio/i
+// (LINHA_ENTREGA vem de conversa.ts.)
 function temValorDeProduto(texto: string): boolean {
   if (/total:?\s*\*?\s*R\$\s*\d/i.test(texto)) return true
   return texto.split(/\n|⏎|(?<=[.!?])\s+/).some((l) => /R\$\s*\d/.test(l) && !LINHA_ENTREGA.test(l))
@@ -8000,12 +8022,7 @@ const MAX_PROCESSED_FOR_AI = 5000
 function buildHistory(chatId: string, beforeSeq: number): Anthropic.Messages.MessageParam[] {
   let entries = log.filter((e) => e.chatId === chatId && (e.seq ?? 0) < beforeSeq)
   // Start of the current conversation: right after the last long silence.
-  for (let i = entries.length - 1; i > 0; i--) {
-    if (entries[i].timestamp - entries[i - 1].timestamp > NOVA_CONVERSA_GAP_MS) {
-      entries = entries.slice(i)
-      break
-    }
-  }
+  entries = entries.slice(inicioNasEntradas(entries, momentoDaMensagem(chatId, beforeSeq)))
   // Drop old entries in blocks of HISTORY_STEP, never one at a time (see above).
   if (entries.length > HISTORY_LIMIT) {
     const corte = Math.floor((entries.length - HISTORY_LIMIT) / HISTORY_STEP) * HISTORY_STEP
@@ -8323,15 +8340,15 @@ function aprovouPorTexto(chatId: string, texto: string, seq: number): boolean {
   return saidas.some((e) => /R\$\s*\d/.test(e.text)) && !saidas.some((e) => /equipe[^.\n]{0,60}confirm|confirm[^.\n]{0,60}equipe/i.test(e.text))
 }
 
+// 30/12 (revisão): pegava o último "R$" de qualquer uma das 6 últimas saídas,
+// inclusive a taxa do Shopping Oiapoque (R$ 10,00) da lista de entrega e o
+// "Falta R$ 14,55" da equipe. Esse valor vai pro Purchase da Meta e pra
+// pergunta do link do Asaas. Agora vale primeiro o "Total: R$" do resumo; sem
+// resumo, o último valor numa linha que não é de entrega, só das falas da Sophia.
 function valorDaConversa(chatId: string): { valor: number; produto?: string; at: number } | undefined {
-  const saidas = log.filter((e) => e.chatId === chatId && e.direction === 'out').slice(-6).reverse()
-  for (const e of saidas) {
-    const todos = [...e.text.matchAll(/R\$\s*([\d.]+,\d{2})/g)]
-    if (!todos.length) continue
-    const valor = toNumber(todos[todos.length - 1][1])
-    if (Number.isFinite(valor) && valor > 0) return { valor, at: Date.now() }
-  }
-  return undefined
+  const saidas = log.filter((e) => e.chatId === chatId && e.direction === 'out').slice(-8).reverse()
+  const valor = valorDasSaidas(saidas)
+  return valor ? { valor, at: Date.now() } : undefined
 }
 
 // 28/11 14:41: "Ok" to the payment answer, and Sophia said the order was
