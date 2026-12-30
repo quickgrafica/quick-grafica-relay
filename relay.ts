@@ -6,7 +6,7 @@ import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from '
 import Anthropic from '@anthropic-ai/sdk'
 import { avisosJaPassados, bloqueioPorErro, codigoCorreios, diasUteis, grupoDoPedido, lerRespostaCobranca, textoLembrete, textoPagamento, textoResumo, linhaRastreio, linkCorreios, sophiaAvisa, corpoDirectSend, falhasDeEnvio, lerRestricao, mesmoNumeroBR, nomeEntrega, perguntaDeSituacao, resumoSituacao, telefoneBR, textoAvisoPedido, type TipoAviso } from './direct-send.js'
 import { baseAsaas, corpoLink, ehPago, lerAmbiente, lerEvento, lerRespostaLink, textoLinkCliente, textoPagoCliente, textoPagoEquipe, textoPerguntaEquipe, tipoCobranca, tokenConfere, type EventoAsaas } from './asaas.js'
-import { FICHA_SOB_CONSULTA, isSobConsulta, tirarPrecoSobConsulta } from './sob-consulta.js'
+import { FICHA_SOB_CONSULTA, isSobConsulta, pedeCartaoDuplo, tirarPrecoSobConsulta } from './sob-consulta.js'
 
 // Load .env — real env wins.
 try {
@@ -2093,6 +2093,8 @@ const SEARCH_INTENTS: Array<{ when: RegExp; add: string; weight?: number }> = [
   { when: /embalagem|rotulo|pote|frasco|garrafa|sache|produto meu/, add: 'adesivo rotulo etiqueta embalagens' },
   { when: /lacre|violac|seguranc|inviolavel/, add: 'lacre de seguranca' },
   { when: /panfleto|folheto|flyer|volante|encarte/, add: 'panfletos flyers folhetos' },
+  // "Cartão que dobra" é o Cartão de visita Duplo (30/12).
+  { when: /\bcart(ao|oes)\b.*\b(dobra(do|dos|vel|r)?|que abre|vinco)\b/, add: 'duplo', weight: 1 },
   { when: /cartaz|poster/, add: 'cartaz' },
   { when: /calendario/, add: 'calendario' },
   { when: /ima |imã|geladeira/, add: 'ima geladeira calendario com ima' },
@@ -8734,13 +8736,14 @@ const CARROSSEL_ABERTURA: Array<{
       { titulo: 'Kraft', produto: 'Cartão de visita Papel Kraft', descricao: 'Visual rústico' },
       { titulo: 'Reciclato', produto: 'Cartão de visita Papel Reciclato', descricao: 'Sustentável' },
       { titulo: 'Holográfico', produto: 'Cartão de visita Holográfico', descricao: 'Efeito furta-cor' },
-      { titulo: 'Duplo', produto: 'Cartão de visita Duplo', descricao: 'Dobrado, 18x5cm aberto' },
+      // O Duplo saiu daqui em 30/12 (pedido do dono): sob consulta, só quando o
+      // cliente pede ou descreve. Veja pedeCartaoDuplo em carrosselDeAbertura.
     ],
     triagem: {
       pergunta: 'Você prefere um cartão mais em conta ou mais sofisticado?',
       grupos: [
         { titulo: 'Mais em conta', valor: 'Quero um cartão de visita mais em conta', modelos: ['Promocional', 'Express'] },
-        { titulo: 'Mais sofisticado', valor: 'Quero um cartão de visita mais sofisticado', modelos: ['Premium', 'Verniz Localizado', 'Hot Stamping', 'Duplo'] },
+        { titulo: 'Mais sofisticado', valor: 'Quero um cartão de visita mais sofisticado', modelos: ['Premium', 'Verniz Localizado', 'Hot Stamping'] },
         { titulo: 'Papel especial', valor: 'Quero um cartão de visita em papel especial', modelos: ['Kraft', 'Reciclato', 'PVC', 'Holográfico'] },
       ],
     },
@@ -8846,6 +8849,8 @@ function respostaDeTriagem(texto: string): { pergunta: string; opcoes: Array<{ t
 
 function carrosselDeAbertura(texto: string): (typeof CARROSSEL_ABERTURA)[number] | undefined {
   if (/\d/.test(texto)) return undefined
+  // Pediu o cartão duplo, que não está na lista → a IA segue com a ficha dele.
+  if (pedeCartaoDuplo(texto)) return undefined
   const fam = CARROSSEL_ABERTURA.find((f) => f.re.test(texto))
   if (!fam) return undefined
   // Já disse o modelo ("panfleto promocional") → a IA segue direto pro produto.

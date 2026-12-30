@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { FICHA_SOB_CONSULTA, isSobConsulta, tirarPrecoSobConsulta } from './sob-consulta.js'
+import { FICHA_SOB_CONSULTA, isSobConsulta, pedeCartaoDuplo, tirarPrecoSobConsulta } from './sob-consulta.js'
 
 test('reconhece o Duplo com e sem código, acento ou espaço sobrando', () => {
   for (const t of [
@@ -43,4 +43,29 @@ test('não mexe no preço dos outros produtos', () => {
 test('a ficha não traz nenhum valor em reais e manda anotar para a equipe', () => {
   assert.doesNotMatch(FICHA_SOB_CONSULTA, /R\$\s*\d/)
   assert.match(FICHA_SOB_CONSULTA, /chamar_equipe/)
+})
+
+test('percebe quem pede ou descreve o cartão duplo', () => {
+  for (const t of [
+    'Quero um cartão de visita duplo',
+    'vocês fazem cartões de visita duplos?',
+    'cartão de visita dobrado ao meio',
+    'cartao de visita com dobra',
+    'queria um cartão de visita que abre',
+    'cartão 18x5',
+  ]) {
+    assert.equal(pedeCartaoDuplo(t), true, t)
+  }
+})
+
+test('pedido comum de cartão não vira Duplo', () => {
+  for (const t of [
+    'Quero cartão de visita',
+    'cartão de visita frente e verso',
+    'cartão de visita dupla face',
+    'Quero um cartão de visita mais sofisticado',
+    'panfleto com dobra',
+  ]) {
+    assert.equal(pedeCartaoDuplo(t), false, t)
+  }
 })
