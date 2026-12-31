@@ -12561,6 +12561,7 @@ function lerWebhookDirectSend(waba: string | undefined, campo: string | undefine
     const env = directSend.enviados[f.wamid]
     if (!env) {
       console.error(`envio: a Meta não entregou uma mensagem (erro ${f.codigo}): ${mascararDados(f.motivo).slice(0, 200)}`)
+      void linkAsaasNaoEntregue(f.wamid, f.codigo)
       continue
     }
     delete directSend.enviados[f.wamid]
@@ -12939,6 +12940,10 @@ interface CobrancaAsaas {
   // Número da equipe que recebeu a pergunta (23/12: a troca de número deixava a
   // pergunta antiga sem resposta possível).
   para?: string
+  // Mensagem do link ao cliente: a Meta aceita e só depois conta, pelo
+  // webhook, se não entregou (31/12: erro 131047, cliente fora da janela de 24 h).
+  wamidLink?: string
+  equipe?: string
 }
 let asaas: { cobrancas: Record<string, CobrancaAsaas>; eventos: string[] } = { cobrancas: {}, eventos: [] }
 try {
@@ -13058,7 +13063,26 @@ async function responderLinkAsaas(resp: { sim: boolean; ref: string }, numero: s
     await sendText(destino, `Criei o link, mas não consegui mandar ao cliente pelo WhatsApp. Se quiser mandar à mão: ${d.url}`)
     return
   }
-  await sendText(destino, teste ? 'Modo teste: o link do sandbox veio para cá, e o cliente não recebeu nada.' : 'Pronto, mandei o link de pagamento ao cliente.')
+  c.wamidLink = (env.data as { messages?: Array<{ id: string }> } | null)?.messages?.[0]?.id
+  c.equipe = destino
+  salvarAsaas()
+  await sendText(destino, teste ? 'Modo teste: o link do sandbox veio para cá, e o cliente não recebeu nada.' : 'Mandei o link de pagamento ao cliente. Se o WhatsApp não entregar, eu te aviso aqui com o link.')
+}
+
+// O WhatsApp aceitou o link e depois contou que não entregou: a equipe recebe o
+// link para mandar à mão. Devolve true se a falha era de um link da Sophia.
+async function linkAsaasNaoEntregue(wamid: string, codigo: number): Promise<boolean> {
+  const ref = Object.keys(asaas.cobrancas).find((k) => asaas.cobrancas[k].wamidLink === wamid)
+  if (!ref) return false
+  const c = asaas.cobrancas[ref]
+  c.wamidLink = undefined
+  salvarAsaas()
+  console.error(`asaas: ${ref} — o WhatsApp não entregou o link ao cliente (erro ${codigo})`)
+  if (!c.equipe || !c.url) return true
+  const motivo = codigo === 131047 ? 'O cliente não escreve há mais de 24 h, e o WhatsApp só deixa a Sophia escrever dentro desse prazo.' : `O WhatsApp recusou o envio (erro ${codigo}).`
+  const quem = c.nome ? ` a ${c.nome}` : ''
+  await sendText(c.equipe, `⚠️ O link de ${brl(c.valor)} não chegou${quem}. ${motivo}\n\nMande pelo app do WhatsApp, na conversa do cliente:\n${c.url}`)
+  return true
 }
 
 async function asaasPago(ev: EventoAsaas): Promise<void> {
