@@ -5463,9 +5463,91 @@ function janelaEquipeAberta(phoneId: string): boolean {
   return Date.now() - (equipeEscreveuEm.get(phoneId) ?? 0) < JANELA_EQUIPE_MS
 }
 // O aviso em texto, quando a janela está aberta. Senão, false, e vai de modelo.
-async function avisoEmTexto(phoneId: string, destino: string, texto: string): Promise<boolean> {
+// 01/01 (pedido do dono): a equipe responde o aviso de um cliente no número
+// da equipe ("Valor fica em 288,00. Envie para ela") e a Sophia manda a
+// informação ao cliente, no chat dele. Cada aviso guarda de qual cliente é,
+// pelo id da mensagem; a resposta da equipe que cita o aviso acha o cliente.
+const AVISOS_CLIENTE_FILE = `${DATA_DIR}/avisos-cliente.json`
+const AVISO_CLIENTE_VALIDO_MS = 3 * 24 * 60 * 60 * 1000
+const avisoDoCliente = new Map<string, { chatId: string; at: number }>()
+try {
+  const salvo = JSON.parse(readFileSync(AVISOS_CLIENTE_FILE, 'utf8')) as Record<string, { chatId: string; at: number }>
+  for (const [id, v] of Object.entries(salvo ?? {})) {
+    if (v && typeof v.chatId === 'string' && typeof v.at === 'number' && Date.now() - v.at < AVISO_CLIENTE_VALIDO_MS) avisoDoCliente.set(id, v)
+  }
+} catch (err) {
+  if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') console.error('aviso-equipe: avisos-cliente.json ilegível:', err)
+}
+function wamidDe(data: unknown): string | undefined {
+  return (data as { messages?: Array<{ id?: string }> } | null)?.messages?.[0]?.id
+}
+function lembrarAvisoDoCliente(wamid: string | undefined, chatId: string): void {
+  if (!wamid) return
+  for (const [id, v] of avisoDoCliente) if (Date.now() - v.at > AVISO_CLIENTE_VALIDO_MS) avisoDoCliente.delete(id)
+  avisoDoCliente.set(wamid, { chatId, at: Date.now() })
+  try {
+    writeFileSync(AVISOS_CLIENTE_FILE, JSON.stringify(Object.fromEntries(avisoDoCliente)))
+  } catch (err) {
+    console.error('aviso-equipe: não salvei avisos-cliente.json:', err)
+  }
+}
+// Cliente do aviso que a equipe respondeu: o aviso citado ("responder" no
+// WhatsApp) ou, sem citação, o único cliente avisado nas últimas 3 horas.
+function clienteDoAvisoRespondido(citado: string | undefined): { chatId?: string; motivo?: string } {
+  if (citado) {
+    const v = avisoDoCliente.get(citado)
+    return v ? { chatId: v.chatId } : { motivo: 'citado-desconhecido' }
+  }
+  const recentes = new Set([...avisoDoCliente.values()].filter((v) => Date.now() - v.at < 3 * 60 * 60 * 1000).map((v) => v.chatId))
+  if (recentes.size === 1) return { chatId: [...recentes][0] }
+  return { motivo: recentes.size ? 'varios' : 'nenhum' }
+}
+let dicaRepasseEm = 0
+const REPASSE_SYSTEM =
+  'Você é a Sophia, assistente da Quick Gráfica no WhatsApp. A equipe da Quick escreveu pra você, no número interno, uma informação sobre o pedido de um cliente. ' +
+  'Escreva a mensagem que você manda agora pro cliente, no seu tom de sempre: curta, gentil, em português do Brasil, com a informação da equipe (valor, prazo, resposta) dita como da Quick. ' +
+  'Nunca copie as instruções internas da equipe (como "envie para ela" ou "passa pro cliente"), nunca invente valor, prazo ou condição que a equipe não disse, e termine com o próximo passo natural do pedido (ex.: "Posso fechar o pedido?"). ' +
+  'Se a mensagem da equipe não tem nada pra passar ao cliente (ex.: "ok", "bom dia", uma pergunta pra você), responda só: NADA'
+async function repassarDaEquipe(clienteChat: string, textoEquipe: string, numeroEquipe: string): Promise<void> {
+  const destinoEquipe = chatKey(EQUIPE_WHATSAPP, numeroEquipe)
+  const nome = clientes[clienteChat]?.nome || 'o cliente'
+  const historico = log
+    .filter((e) => e.chatId === clienteChat)
+    .slice(-12)
+    .map((e) => `${e.direction === 'in' ? 'cliente' : e.origem === 'eco' ? 'equipe' : 'Sophia'}: ${e.text.replace(/\s+/g, ' ').slice(0, 300)}`)
+    .join('\n')
+  let texto = ''
+  try {
+    const resp = await anthropic.messages.create({
+      model: AI_MODEL,
+      max_tokens: 600,
+      system: REPASSE_SYSTEM,
+      messages: [{ role: 'user', content: `Conversa recente com ${nome}:\n${historico || '(sem histórico)'}\n\nMensagem da equipe:\n${textoEquipe}` }],
+    })
+    registrarUso(clienteChat, 0, resp.usage)
+    texto = textOf(resp.content)
+  } catch (err) {
+    console.error('repasse: IA falhou:', err)
+    await sendText(destinoEquipe, `⚠️ Não consegui montar a mensagem pra ${nome}. Responda pelo app, na conversa do cliente.`)
+    return
+  }
+  if (!texto || /^NADA\.?$/i.test(texto.trim())) {
+    console.log(`repasse: mensagem da equipe sem informação pra ${clienteChat} — nada enviado`)
+    return
+  }
+  const r = await sendText(clienteChat, texto)
+  if (r.ok) {
+    console.log(`repasse: a equipe respondeu o aviso e a Sophia mandou pra ${clienteChat}`)
+    await sendText(destinoEquipe, `✅ Mandei pra ${nome}:\n\n${texto}`)
+  } else {
+    console.error(`repasse: não entregue a ${clienteChat}:`, JSON.stringify(r.data).slice(0, 200))
+    await sendText(destinoEquipe, `⚠️ Não consegui mandar pra ${nome}: o WhatsApp só deixa escrever até 24 h depois da última mensagem do cliente. Responda pelo app, na conversa do cliente.`)
+  }
+}
+async function avisoEmTexto(phoneId: string, destino: string, texto: string, chatCliente?: string): Promise<boolean> {
   if (!janelaEquipeAberta(phoneId)) return false
   const r = await sendText(destino, texto)
+  if (r.ok && chatCliente) lembrarAvisoDoCliente(wamidDe(r.data), chatCliente)
   if (!r.ok) console.error('aviso-equipe: texto recusado, indo de modelo:', JSON.stringify(r.data).slice(0, 200))
   return r.ok
 }
@@ -6392,6 +6474,7 @@ async function enviarAvisoEquipe(chatId: string, pushName?: string, motivo?: str
         `🔔 *${partes.titulo}*\n\n👤 Cliente: ${nome}\n📞 Telefone: ${telefoneLegivel(to)}\n\n🧾 Pedido: ${partes.pedido}\n💳 Pagamento: ${partes.pagamento}\n📌 Pendências: ${partes.pendencias}\n\n` +
         'Responda na própria conversa do cliente, pelo app do WhatsApp Business.'
       const r = await enviarDirectSend(chatKey(EQUIPE_WHATSAPP, de), texto, 'qg_aviso_equipe', `aviso à equipe · ${setor || 'atendimento'}`, false)
+      if (r.ok) lembrarAvisoDoCliente(r.wamid, chatId)
       console.log(`aviso-equipe: ${chatId} — número sem resumo; ${r.ok ? `aviso enviado a ${EQUIPE_WHATSAPP}` : `aviso não foi (${r.motivo})`} (${setor || 'atendimento'})`)
     }
     return true
@@ -6415,7 +6498,7 @@ async function enviarAvisoEquipe(chatId: string, pushName?: string, motivo?: str
   const partes = partesDoAviso(motivo, setor, pedido)
   const texto =
     `🔔 *${partes.titulo}*\n\n👤 Cliente: ${params[0]}\n📞 Telefone: ${params[1]}\n\n🧾 Pedido: ${partes.pedido}\n💳 Pagamento: ${partes.pagamento}\n📌 Pendências: ${partes.pendencias}\n\nResponder: ${params[3]}`
-  if (await avisoEmTexto(phoneId, destino, texto)) {
+  if (await avisoEmTexto(phoneId, destino, texto, chatId)) {
     console.log(`aviso-equipe: avisado ${EQUIPE_WHATSAPP} sobre ${chatId} (texto, janela aberta)`)
     return true
   }
@@ -6437,6 +6520,7 @@ async function enviarAvisoEquipe(chatId: string, pushName?: string, motivo?: str
       [partes.titulo, params[0], params[1], partes.pedido, partes.pagamento, partes.pendencias, params[3]].map(paramModelo),
     )
     if (r.ok) {
+      lembrarAvisoDoCliente(wamidDe(r.data), chatId)
       console.log(`aviso-equipe: avisado ${EQUIPE_WHATSAPP} sobre ${chatId} (modelo novo)`)
       guardarAvisoEmModelo(phoneId, texto)
       return true
@@ -6447,6 +6531,7 @@ async function enviarAvisoEquipe(chatId: string, pushName?: string, motivo?: str
   if (modelo.status === 'APPROVED') {
     const r = await enviarModelo(EQUIPE_MODELO, params)
     if (r.ok) {
+      lembrarAvisoDoCliente(wamidDe(r.data), chatId)
       console.log(`aviso-equipe: avisado ${EQUIPE_WHATSAPP} sobre ${chatId} (modelo)`)
       guardarAvisoEmModelo(phoneId, texto)
       return true
@@ -6456,6 +6541,7 @@ async function enviarAvisoEquipe(chatId: string, pushName?: string, motivo?: str
   }
 
   const r = await sendText(destino, texto)
+  if (r.ok) lembrarAvisoDoCliente(wamidDe(r.data), chatId)
   if (r.ok) console.log(`aviso-equipe: avisado ${EQUIPE_WHATSAPP} sobre ${chatId} (texto livre)`)
   else
     console.error(
@@ -10500,6 +10586,8 @@ interface WaMessage {
     list_reply?: { id: string; title: string; description?: string }
     nfm_reply?: { name?: string; body?: string; response_json?: string }
   }
+  // Message this one replies to (swipe-to-reply): Meta sends its id here.
+  context?: { id?: string; from?: string }
   // Referral data from Click-to-WhatsApp ads
   referral?: WaReferral & { source_id?: string }
 }
@@ -10746,6 +10834,19 @@ function parseMessages(payload: WaWebhookPayload): Promise<void>[] {
         // como se fosse cliente. Mesma comparação que o Asaas já usa.
         if (EQUIPE_WHATSAPP && mesmoNumeroBR(msg.from, EQUIPE_WHATSAPP)) {
           void equipeEscreveu(numero).catch((err) => console.error('aviso-equipe: reenvio em texto:', err))
+          const corpo = msg.type === 'text' ? (msg.text?.body ?? '').trim() : ''
+          if (corpo && corpo !== '---' && !processedForAI.has(msg.id)) {
+            processedForAI.add(msg.id)
+            const alvo = clienteDoAvisoRespondido(msg.context?.id)
+            if (alvo.chatId) {
+              const cliente = alvo.chatId
+              void repassarDaEquipe(cliente, corpo, numero).catch((err) => console.error('repasse: falhou:', err))
+            } else if ((alvo.motivo === 'varios' || alvo.motivo === 'citado-desconhecido') && Date.now() - dicaRepasseEm > 30 * 60 * 1000) {
+              dicaRepasseEm = Date.now()
+              console.log(`repasse: mensagem da equipe sem cliente certo (${alvo.motivo}) — pedi pra responder o aviso`)
+              void sendText(chatKey(EQUIPE_WHATSAPP, numero), 'Pra eu mandar ao cliente, responda (arraste pro lado) o aviso dele e escreva a informação. Se for outra coisa, pode ignorar esta mensagem.')
+            }
+          }
           continue
         }
         if (NAO_RESPONDER.has(msg.from)) {
@@ -12534,7 +12635,7 @@ function eventoDirectSend(texto: string, erro = false): void {
   salvarDirectSend()
 }
 
-async function enviarDirectSend(destino: string, texto: string, modelo: string | undefined, rotulo: string, avisar: boolean, botoes?: Array<{ id: string; title: string }>): Promise<{ ok: boolean; motivo?: string }> {
+async function enviarDirectSend(destino: string, texto: string, modelo: string | undefined, rotulo: string, avisar: boolean, botoes?: Array<{ id: string; title: string }>): Promise<{ ok: boolean; motivo?: string; wamid?: string }> {
   const { phoneId } = splitChat(destino)
   const waba = wabaPorNumero.get(phoneId) ?? (phoneId === PHONE_NUMBER_ID ? WABA_ID : '')
   const bloqueio = waba ? directSend.bloqueios[waba] : undefined
@@ -12547,7 +12648,7 @@ async function enviarDirectSend(destino: string, texto: string, modelo: string |
     const wamid = (r.data as { messages?: Array<{ id: string }> }).messages?.[0]?.id
     if (wamid) directSend.enviados[wamid] = { rotulo, at: Date.now(), avisar }
     eventoDirectSend(`${rotulo}: aceito pela Meta (número ${phoneId}${modelo ? `, modelo ${modelo}` : ''})`)
-    return { ok: true }
+    return { ok: true, wamid }
   }
   const e = (r.data as { error?: { code?: number; message?: string; error_data?: { details?: string } } })?.error
   const detalhe = String(e?.error_data?.details ?? e?.message ?? `HTTP ${r.status}`)
