@@ -5607,7 +5607,7 @@ function verificarAvisosEmEspera(): void {
 
 function agendarLembreteEquipe(chatId: string, tipo: 'pedido' | 'atendimento'): void {
   if (LEMBRETE_EQUIPE_MS <= 0) return
-  if (EQUIPE_WHATSAPP && splitChat(chatId).to === EQUIPE_WHATSAPP) return
+  if (EQUIPE_WHATSAPP && mesmoNumeroBR(splitChat(chatId).to, EQUIPE_WHATSAPP)) return
   const anterior = lembretesEquipe.get(chatId)
   if (anterior) clearTimeout(anterior)
   const desde = Date.now()
@@ -6736,7 +6736,7 @@ async function verificarLembreteRapido(): Promise<void> {
     if (parado < espera || parado > espera + 60 * 60 * 1000) continue
     const { phoneId, to } = splitChat(chatId)
     if (phoneId && phoneId !== PHONE_NUMBER_ID && !NUMEROS_ATIVOS.has(phoneId)) continue
-    if ((EQUIPE_WHATSAPP && to === EQUIPE_WHATSAPP) || emSombra(chatId) || sophiaPausada(chatId) || fechouAgora(chatId) || negociacaoPix.has(chatId)) continue
+    if ((EQUIPE_WHATSAPP && mesmoNumeroBR(to, EQUIPE_WHATSAPP)) || emSombra(chatId) || sophiaPausada(chatId) || fechouAgora(chatId) || negociacaoPix.has(chatId)) continue
     const fechou = recentlyClosed.get(chatId)
     if (fechou && fechou > ultima.timestamp - 60 * 60 * 1000) continue
     // Uma vez por conversa: nada de chamar de novo se já chamou depois da
@@ -6777,7 +6777,7 @@ async function verificarRetomadas(): Promise<void> {
   for (const [chatId, entradas] of porChat) {
     const { phoneId, to } = splitChat(chatId)
     if (phoneId && phoneId !== PHONE_NUMBER_ID && !NUMEROS_ATIVOS.has(phoneId)) continue
-    if ((EQUIPE_WHATSAPP && to === EQUIPE_WHATSAPP) || emSombra(chatId) || sophiaPausada(chatId) || fechouAgora(chatId)) continue
+    if ((EQUIPE_WHATSAPP && mesmoNumeroBR(to, EQUIPE_WHATSAPP)) || emSombra(chatId) || sophiaPausada(chatId) || fechouAgora(chatId)) continue
     let i = entradas.length - 1
     while (i >= 0 && entradas[i].direction !== 'in') i--
     if (i < 0) continue
@@ -10741,7 +10741,10 @@ function parseMessages(payload: WaWebhookPayload): Promise<void>[] {
             continue
           }
         }
-        if (EQUIPE_WHATSAPP && msg.from === EQUIPE_WHATSAPP) {
+        // 01/01 (#7e58bd): o WhatsApp mandou o número da equipe sem o 9
+        // (553184479625), a comparação exata falhou e a Sophia respondeu a equipe
+        // como se fosse cliente. Mesma comparação que o Asaas já usa.
+        if (EQUIPE_WHATSAPP && mesmoNumeroBR(msg.from, EQUIPE_WHATSAPP)) {
           void equipeEscreveu(numero).catch((err) => console.error('aviso-equipe: reenvio em texto:', err))
           continue
         }
