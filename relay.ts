@@ -5,7 +5,7 @@ import { createHmac, createHash, randomBytes, timingSafeEqual } from 'node:crypt
 import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from 'node:fs'
 import Anthropic from '@anthropic-ai/sdk'
 import { avisosJaPassados, bloqueioPorErro, codigoCorreios, diasUteis, grupoDoPedido, lerRespostaCobranca, textoLembrete, textoPagamento, textoResumo, linhaRastreio, linkCorreios, sophiaAvisa, corpoDirectSend, falhasDeEnvio, lerRestricao, mesmoNumeroBR, nomeEntrega, perguntaDeSituacao, resumoSituacao, telefoneBR, textoAvisoPedido, type TipoAviso } from './direct-send.js'
-import { baseAsaas, corpoLink, ehPago, lerAmbiente, lerEvento, lerRespostaLink, textoLinkCliente, textoPagoCliente, textoPagoEquipe, textoPerguntaEquipe, tipoCobranca, tokenConfere, type EventoAsaas } from './asaas.js'
+import { baseAsaas, corpoLink, ehPago, parcelasMax, lerAmbiente, lerEvento, lerRespostaLink, textoLinkCliente, textoPagoCliente, textoPagoEquipe, textoPerguntaEquipe, tipoCobranca, tokenConfere, type EventoAsaas } from './asaas.js'
 import { FICHA_SOB_CONSULTA, isSobConsulta, pedeCartaoDuplo, tirarPrecoSobConsulta } from './sob-consulta.js'
 
 // Load .env — real env wins.
@@ -13058,7 +13058,7 @@ async function responderLinkAsaas(resp: { sim: boolean; ref: string }, numero: s
   salvarAsaas()
   console.log(`asaas: ${resp.ref} — link ${d.id} criado (${brl(c.valor)})`)
   const teste = ASAAS_TESTE || c.teste
-  const env = await sendText(teste ? destino : c.chatId, textoLinkCliente({ nome: c.nome, valor: brl(c.valor), tipo: c.tipo, url: d.url }))
+  const env = await sendText(teste ? destino : c.chatId, textoLinkCliente({ nome: c.nome, valor: brl(c.valor), tipo: c.tipo, url: d.url, parcelas: parcelasMax(c.valor, c.tipo) }))
   if (!env.ok) {
     await sendText(destino, `Criei o link, mas não consegui mandar ao cliente pelo WhatsApp. Se quiser mandar à mão: ${d.url}`)
     return
@@ -13097,7 +13097,9 @@ async function asaasPago(ev: EventoAsaas): Promise<void> {
   c.pagoEm = Date.now()
   salvarAsaas()
   const de = deAsaas()
-  const valor = brl(ev.valor ?? c.valor)
+  // No parcelado, cada parcela chega como um pagamento: o valor do evento é só
+  // a parcela. O total do pedido é o que vale para o cliente e a equipe.
+  const valor = brl(ev.valor !== undefined && ev.valor >= c.valor - 0.005 ? ev.valor : c.valor)
   const teste = ASAAS_TESTE || c.teste
   console.log(`asaas: ${ref} — pago (${valor}, ${ev.evento})`)
   const paraCliente = teste ? (de ? chatKey(NUMERO_ASAAS, de) : '') : c.chatId

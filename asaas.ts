@@ -33,16 +33,27 @@ export interface PedidoLink {
   produto?: string
   tipo: 'PIX' | 'CREDIT_CARD'
 }
-// Link de uso único (DETACHED), à vista, sem aviso do Asaas por e-mail/SMS
-// (quem fala com o cliente é a Sophia), válido por 7 dias.
+// Parcelas sem juros no cartão (regra do dono): abaixo de R$ 1.000,00 até 3x,
+// a partir de R$ 1.000,00 até 6x (01/01/2027). Cada parcela fica com pelo
+// menos R$ 5,00, por cautela com o mínimo do cartão. Pix é sempre 1.
+export function parcelasMax(valor: number, tipo: 'PIX' | 'CREDIT_CARD'): number {
+  if (tipo !== 'CREDIT_CARD') return 1
+  const faixa = valor >= 1000 ? 6 : 3
+  return Math.max(1, Math.min(faixa, Math.floor(valor / 5)))
+}
+
+// Link sem aviso do Asaas por e-mail/SMS (quem fala com o cliente é a Sophia),
+// válido por 7 dias. Cartão com parcelas vira INSTALLMENT: o cliente escolhe
+// de 1 até maxInstallmentCount na hora de pagar. O resto fica DETACHED (à vista).
 export function corpoLink(p: PedidoLink, agora: number): Record<string, unknown> {
+  const parcelas = parcelasMax(p.valor, p.tipo)
   return {
     name: 'Pedido Quick Gráfica',
     description: (p.produto ? `${p.produto} · ` : '') + `ref. ${p.ref}`,
     value: Math.round(p.valor * 100) / 100,
     billingType: p.tipo,
-    chargeType: 'DETACHED',
-    ...(p.tipo === 'CREDIT_CARD' ? { maxInstallmentCount: 1 } : {}),
+    chargeType: parcelas > 1 ? 'INSTALLMENT' : 'DETACHED',
+    ...(p.tipo === 'CREDIT_CARD' ? { maxInstallmentCount: parcelas } : {}),
     // O Asaas exige os dias úteis de vencimento também no Pix e no cartão (erro 400 sem eles, 22/12).
     dueDateLimitDays: 3,
     endDate: diaMais(agora, 7),
@@ -101,9 +112,10 @@ export function textoPerguntaEquipe(o: { cliente: string; produto?: string; valo
     'Se for boleto, sinal ou pagamento combinado, toque em Não mandar.'
   )
 }
-export function textoLinkCliente(o: { nome?: string; valor: string; tipo: string; url: string }): string {
+export function textoLinkCliente(o: { nome?: string; valor: string; tipo: string; url: string; parcelas?: number }): string {
+  const forma = o.parcelas && o.parcelas > 1 ? `${nomeTipo(o.tipo)}, em até ${o.parcelas}x sem juros` : nomeTipo(o.tipo)
   return (
-    `${o.nome ? `${o.nome}, a` : 'A'}qui está o link para pagar o seu pedido, no valor de *${o.valor}* (${nomeTipo(o.tipo)}):\n${o.url}\n\n` +
+    `${o.nome ? `${o.nome}, a` : 'A'}qui está o link para pagar o seu pedido, no valor de *${o.valor}* (${forma}):\n${o.url}\n\n` +
     'Assim que o pagamento for confirmado, eu te aviso por aqui. 🙂'
   )
 }
