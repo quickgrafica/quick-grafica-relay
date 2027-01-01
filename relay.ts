@@ -5436,7 +5436,7 @@ const pedidoEsperandoFicha = new Map<string, { motivo: string; pushName?: string
 // escrever pra este número. Por número da Sophia: quando a equipe escreveu e
 // os avisos que foram de modelo desde então, pra reenviar em texto.
 const equipeEscreveuEm = new Map<string, number>()
-const avisosEmModelo = new Map<string, Array<{ texto: string; at: number }>>()
+const avisosEmModelo = new Map<string, Array<{ texto: string; at: number; chatId?: string }>>()
 const JANELA_EQUIPE_MS = 23 * 60 * 60 * 1000
 const ESPERA_FICHA_MS = 20 * 60 * 1000
 // O texto do último aviso de pedido fechado de cada cliente (pra não repetir
@@ -5449,7 +5449,7 @@ try {
       pendencias?: Record<string, { itens: string[]; pushName?: string; desde: number }>
       pedidos?: Record<string, { motivo: string; pushName?: string; ate: number }>
       equipeEscreveuEm?: Record<string, number>
-      avisosEmModelo?: Record<string, Array<{ texto: string; at: number }>>
+      avisosEmModelo?: Record<string, Array<{ texto: string; at: number; chatId?: string }>>
     }
     for (const [k, v] of Object.entries(d.equipeEscreveuEm ?? {})) if (typeof v === 'number') equipeEscreveuEm.set(k, v)
     for (const [k, v] of Object.entries(d.avisosEmModelo ?? {})) if (Array.isArray(v)) avisosEmModelo.set(k, v)
@@ -5552,9 +5552,9 @@ async function avisoEmTexto(phoneId: string, destino: string, texto: string, cha
   return r.ok
 }
 // Aviso que foi de modelo: guardado pra sair em texto quando a equipe escrever.
-function guardarAvisoEmModelo(phoneId: string, texto: string): void {
+function guardarAvisoEmModelo(phoneId: string, texto: string, chatId?: string): void {
   const lista = (avisosEmModelo.get(phoneId) ?? []).filter((a) => Date.now() - a.at < 24 * 60 * 60 * 1000)
-  lista.push({ texto, at: Date.now() })
+  lista.push({ texto, at: Date.now(), chatId })
   avisosEmModelo.set(phoneId, lista.slice(-10))
   salvarEspera()
 }
@@ -5569,16 +5569,14 @@ async function equipeEscreveu(phoneId: string): Promise<void> {
   const destino = chatKey(EQUIPE_WHATSAPP, phoneId)
   console.log(`aviso-equipe: a equipe escreveu — avisos em texto pelas próximas 23 h (${pendentes.length} pra reenviar)`)
   if (pendentes.length) {
-    let bloco = ''
+    // 01/01 16:40: os 4 avisos voltaram juntos numa mensagem só, e a resposta
+    // da equipe a ela não achava o cliente. Agora cada aviso sai sozinho e
+    // fica ligado ao cliente dele, pra equipe poder responder o aviso.
     for (const a of pendentes) {
-      const parte = a.texto
-      if (bloco && bloco.length + parte.length + 8 > 3800) {
-        await sendText(destino, bloco)
-        bloco = ''
-      }
-      bloco = bloco ? `${bloco}\n\n— — —\n\n${parte}` : parte
+      if (a.chatId && mesmoNumeroBR(splitChat(a.chatId).to, EQUIPE_WHATSAPP)) continue
+      const r = await sendText(destino, a.texto)
+      if (r.ok && a.chatId) lembrarAvisoDoCliente(wamidDe(r.data), a.chatId)
     }
-    if (bloco) await sendText(destino, bloco)
     confirmouJanelaEm.set(phoneId, Date.now())
     return
   }
@@ -6229,7 +6227,7 @@ async function avisarCadastro(chatId: string, ficha: NonNullable<ReturnType<type
   })
   if (r.ok) {
     console.log(`aviso-cadastro: avisado ${EQUIPE_WHATSAPP} sobre ${chatId}`)
-    guardarAvisoEmModelo(phoneId, textoCadastro)
+    guardarAvisoEmModelo(phoneId, textoCadastro, chatId)
     return true
   }
   console.error('aviso-cadastro: modelo recusado, indo pelo aviso antigo:', JSON.stringify(r.data).slice(0, 300))
@@ -6443,6 +6441,8 @@ async function avisarEquipe(
 }
 async function enviarAvisoEquipe(chatId: string, pushName?: string, motivo?: string, setor?: string): Promise<boolean> {
   if (!EQUIPE_WHATSAPP) return false
+  // 01/01: a conversa do próprio número da equipe virou "Quick Atende 2" num aviso.
+  if (mesmoNumeroBR(splitChat(chatId).to, EQUIPE_WHATSAPP)) return false
   // 28/11 13:49: a second order closed 3 minutes after the first one and its
   // alert was swallowed as "já avisado" — same chat, same sector. The subject
   // is part of the key now: the same request inside 30 minutes is still
@@ -6522,7 +6522,7 @@ async function enviarAvisoEquipe(chatId: string, pushName?: string, motivo?: str
     if (r.ok) {
       lembrarAvisoDoCliente(wamidDe(r.data), chatId)
       console.log(`aviso-equipe: avisado ${EQUIPE_WHATSAPP} sobre ${chatId} (modelo novo)`)
-      guardarAvisoEmModelo(phoneId, texto)
+      guardarAvisoEmModelo(phoneId, texto, chatId)
       return true
     }
     console.error('aviso-equipe: modelo novo recusado, indo do antigo:', JSON.stringify(r.data).slice(0, 300))
@@ -6533,7 +6533,7 @@ async function enviarAvisoEquipe(chatId: string, pushName?: string, motivo?: str
     if (r.ok) {
       lembrarAvisoDoCliente(wamidDe(r.data), chatId)
       console.log(`aviso-equipe: avisado ${EQUIPE_WHATSAPP} sobre ${chatId} (modelo)`)
-      guardarAvisoEmModelo(phoneId, texto)
+      guardarAvisoEmModelo(phoneId, texto, chatId)
       return true
     }
   } else {
@@ -10844,7 +10844,12 @@ function parseMessages(payload: WaWebhookPayload): Promise<void>[] {
             } else if ((alvo.motivo === 'varios' || alvo.motivo === 'citado-desconhecido') && Date.now() - dicaRepasseEm > 30 * 60 * 1000) {
               dicaRepasseEm = Date.now()
               console.log(`repasse: mensagem da equipe sem cliente certo (${alvo.motivo}) — pedi pra responder o aviso`)
-              void sendText(chatKey(EQUIPE_WHATSAPP, numero), 'Pra eu mandar ao cliente, responda (arraste pro lado) o aviso dele e escreva a informação. Se for outra coisa, pode ignorar esta mensagem.')
+              void sendText(
+                chatKey(EQUIPE_WHATSAPP, numero),
+                alvo.motivo === 'citado-desconhecido'
+                  ? 'Não sei de qual cliente é esse aviso (é de antes de eu guardar isso), então não mandei nada. Responda um aviso mais novo do cliente ou responda pelo app, na conversa dele. Se for outra coisa, pode ignorar esta mensagem.'
+                  : 'Pra eu mandar ao cliente, responda (arraste pro lado) o aviso dele e escreva a informação. Se for outra coisa, pode ignorar esta mensagem.',
+              )
             }
           }
           continue
